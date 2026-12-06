@@ -1,0 +1,253 @@
+import argparse
+from pathlib import Path
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+
+# constants for files
+FILE_BASE_NAME = "image_"
+FILE_EXTENSION = ".ink"
+SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+
+# constants for EINK (Spectra 6: 800x480, 6 colors)
+FRAME_RESOLUTION = (800, 480)
+FRAME_COLOURS = 6
+PALETTE_TO_NIBBLE = (0x0, 0x1, 0x2, 0x3, 0x5, 0x6)
+
+# Spectra 6 palettes in index order 0..5 -> hardware nibbles [0x0, 0x1, 0x2, 0x3, 0x5, 0x6]
+SATURATED_PALETTE = [
+    (0, 0, 0),        # 0: Black  (0x0)
+    (255, 255, 255),  # 1: White  (0x1)
+    (255, 255, 0),    # 2: Yellow (0x2)
+    (255, 0, 0),      # 3: Red    (0x3)
+    (0, 0, 255),      # 4: Blue   (0x5)
+    (0, 255, 0),      # 5: Green  (0x6)
+]
+
+DESATURATED_PALETTE = [
+    (0, 0, 0),        # 0: Black  (0x0)
+    (161, 164, 165),  # 1: White  (0x1)
+    (208, 190, 71),   # 2: Yellow (0x2)
+    (156, 72, 75),    # 3: Red    (0x3)
+    (61, 59, 94),     # 4: Blue   (0x5)
+    (58, 91, 70),     # 5: Green  (0x6)
+]
+
+
+def resize_image(image: Image.Image) -> Image.Image:
+    """
+    Auto-orient via EXIF and center-crop/resize the image to 800x480.
+    """
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    return ImageOps.fit(image, FRAME_RESOLUTION, Image.Resampling.LANCZOS)
+
+
+def sharpen_image(image: Image.Image) -> Image.Image:
+    """
+    Apply a subtle unsharp mask to restore edge crispness after downscaling.
+    """
+    return image.filter(ImageFilter.UnsharpMask(radius=1, percent=80, threshold=3))
+
+
+def lift_shadows(image: Image.Image, gamma: float = 0.85) -> Image.Image:
+    """
+    Apply a gentle gamma lift (< 1.0 brightens shadows) so dark regions don't crush to solid black.
+    """
+    lut = [int(round(((i / 255.0) ** gamma) * 255)) for i in range(256)]
+    return image.point(lut * 3)
+
+
+def enhance_for_eink(
+    image: Image.Image,
+    saturation: float = 1.2,
+    contrast: float = 1.1,
+) -> Image.Image:
+    """
+    Auto-contrast and gently boost color saturation & contrast for reflective e-ink.
+    """
+    image = ImageOps.autocontrast(image, cutoff=1)
+    image = ImageEnhance.Color(image).enhance(saturation)
+    image = ImageEnhance.Contrast(image).enhance(contrast)
+    return image
+
+
+def build_spectra6_palette(palette_saturation: float = 0.5) -> Image.Image:
+    """
+    Build a 6-color Pillow palette image blended between measured (0.0) and idealized (1.0) RGB.
+    """
+    s = max(0.0, min(1.0, palette_saturation))
+    flat: list[int] = []
+    for sat, desat in zip(SATURATED_PALETTE, DESATURATED_PALETTE):
+        r = int(round(sat[0] * s + desat[0] * (1.0 - s)))
+        g = int(round(sat[1] * s + desat[1] * (1.0 - s)))
+        b = int(round(sat[2] * s + desat[2] * (1.0 - s)))
+        flat.extend([r, g, b])
+
+    # Pillow requires a 256-entry (768-byte) palette
+    flat.extend([0, 0, 0] * (256 - FRAME_COLOURS))
+
+    palette_image = Image.new("P", (1, 1))
+    palette_image.putpalette(flat)
+    return palette_image
+
+
+def convert_to_ink_format(
+    image: Image.Image,
+    palette_saturation: float = 0.5,
+) -> Image.Image:
+    """
+    Apply Floyd-Steinberg dithering to map an RGB image to the 6-color Spectra 6 palette.
+    Returns a "P" mode image whose pixel values are palette indices 0..5.
+    """
+    palette_image = build_spectra6_palette(palette_saturation)
+    return image.convert("RGB").quantize(
+        palette=palette_image,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+
+def convert_to_bytes(image: Image.Image) -> bytes:
+    """
+    Convert a "P" mode image to the InkFrame .ink binary format.
+    Each pixel is represented by 4 bits (nibble), so two pixels are packed into one byte.
+    The output is a bytes object containing the packed pixel data.
+    """
+    if image.mode != "P":
+        raise ValueError("Image must be in 'P' mode with palette indices.")
+
+    width, height = image.size
+    pixel_data = image.tobytes()
+    packed_data = bytearray()
+
+    for y in range(height):
+        for x in range(0, width, 2):
+            # Map palette indices 0..5 to Spectra 6 hardware nibbles (0x4 is unused)
+            p1 = PALETTE_TO_NIBBLE[pixel_data[y * width + x]]
+            p2 = PALETTE_TO_NIBBLE[pixel_data[y * width + x + 1]] if x + 1 < width else 0
+            # Pack two 4-bit pixels into one byte
+            packed_byte = (p1 << 4) | (p2 & 0x0F)
+            packed_data.append(packed_byte)
+
+    return bytes(packed_data)
+
+def format_header(width: int, height: int) -> bytes:
+    """
+        typedef struct __attribute__((packed)) {
+            char     magic[4];    // "INK6"
+            uint8_t  version;     // 1
+            uint8_t  flags;       // bit 0: 0 = landscape, 1 = portrait (metadata only); bits 1..7: 0
+            uint16_t width;       // 800
+            uint16_t height;      // 480
+            uint8_t  bpp;         // 4 (bits per pixel, 2 pixels per byte)
+            uint8_t  compression; // 0 = raw uncompressed (reserved for future use)
+            uint32_t crc32;       // Optional CRC32 of payload (0 = skip verification)
+        } ink_header_t;           // Total: 16 bytes
+    """
+    magic = b"INK6"
+    version = 1
+    flags = 0  # landscape
+    bpp = 4
+    compression = 0
+    crc32 = 0
+
+    header = bytearray()
+    header.extend(magic)
+    header.append(version)
+    header.append(flags)
+    header.extend(width.to_bytes(2, "little"))
+    header.extend(height.to_bytes(2, "little"))
+    header.append(bpp)
+    header.append(compression)
+    header.extend(crc32.to_bytes(4, "little"))
+
+    return bytes(header)
+
+def save_ink_file(image: Image.Image, output_path: Path) -> None:
+    """
+    Save a "P" mode image to the InkFrame .ink binary format.
+    """
+    if image.mode != "P":
+        raise ValueError("Image must be in 'P' mode with palette indices.")
+
+    width, height = image.size
+    header = format_header(width, height)
+    payload = convert_to_bytes(image)
+
+    with open(output_path, "wb") as f:
+        f.write(header)
+        f.write(payload)
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Convert images to InkFrame .ink format.")
+
+    input_group = parser.add_mutually_exclusive_group(required=True)
+
+    # input a single file
+    input_group.add_argument(
+        "-f",
+        "--file",
+        type=Path,
+        help="Path to the image file to convert.",
+    )
+
+    # input a directory of files
+    input_group.add_argument(
+        "-d",
+        "--directory",
+        type=Path,
+        help="Path to the directory containing images to convert.",
+    )
+
+    # output location
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Path to the output directory where converted .ink files will be saved.",
+    )
+
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Also save a dithered PNG preview alongside each .ink file.",
+    )
+
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    if args.file:
+        files = [args.file]
+    else:
+        files = sorted(
+            p
+            for p in args.directory.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in SUPPORTED_EXTS
+        )
+
+    for src in files:
+        with Image.open(src) as img:
+            processed = resize_image(img)
+            processed = sharpen_image(processed)
+            processed = lift_shadows(processed)
+            processed = enhance_for_eink(processed)
+            dithered = convert_to_ink_format(processed)
+
+            ink_path = args.output / f"{src.stem}{FILE_EXTENSION}"
+            save_ink_file(dithered, ink_path)
+            print(f"Saved: {ink_path} ({ink_path.stat().st_size} bytes)")
+
+            if args.preview:
+                preview_path = args.output / f"{src.stem}_preview.png"
+                dithered.convert("RGB").save(preview_path)
+                print(f"Saved preview: {preview_path}")
+
+
+if __name__ == "__main__":
+    main()
+
+

@@ -1,0 +1,87 @@
+import struct
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+import ink_convert as ic
+
+
+def test_resize_image_dimensions_and_rgb() -> None:
+    src = Image.new("RGBA", (600, 1200), (100, 150, 200, 255))
+    out = ic.resize_image(src)
+    assert out.size == (800, 480)
+    assert out.mode == "RGB"
+
+
+def test_lift_shadows_brightens_midtones_and_preserves_endpoints() -> None:
+    img = Image.new("RGB", (3, 1))
+    img.putpixel((0, 0), (0, 0, 0))
+    img.putpixel((1, 0), (128, 128, 128))
+    img.putpixel((2, 0), (255, 255, 255))
+
+    out = ic.lift_shadows(img, gamma=0.85)
+    assert out.getpixel((0, 0)) == (0, 0, 0)
+    assert out.getpixel((1, 0))[0] > 128
+    assert out.getpixel((2, 0)) == (255, 255, 255)
+
+
+def test_build_spectra6_palette_endpoints() -> None:
+    pal_desat = ic.build_spectra6_palette(0.0).getpalette()[:18]
+    assert pal_desat == [c for rgb in ic.DESATURATED_PALETTE for c in rgb]
+
+    pal_sat = ic.build_spectra6_palette(1.0).getpalette()[:18]
+    assert pal_sat == [c for rgb in ic.SATURATED_PALETTE for c in rgb]
+
+
+def test_convert_to_ink_format_mode_and_range() -> None:
+    src = Image.new("RGB", (800, 480), (200, 120, 40))
+    out = ic.convert_to_ink_format(src)
+    assert out.mode == "P"
+    assert out.size == (800, 480)
+    assert max(out.tobytes()) <= 5
+
+
+def test_format_header_spec() -> None:
+    hdr = ic.format_header(800, 480)
+    assert len(hdr) == 16
+
+    magic, version, flags, width, height, bpp, compression, crc32 = struct.unpack(
+        "<4sBBHHBBI", hdr
+    )
+    assert magic == b"INK6"
+    assert version == 1
+    assert flags == 0
+    assert width == 800
+    assert height == 480
+    assert bpp == 4
+    assert compression == 0
+    assert crc32 == 0
+
+
+def test_convert_to_bytes_rejects_non_palette_mode() -> None:
+    rgb = Image.new("RGB", (4, 2))
+    with pytest.raises(ValueError):
+        ic.convert_to_bytes(rgb)
+
+
+def test_convert_to_bytes_packs_spectra6_nibbles() -> None:
+    # 6 pixels covering palette indices 0..5
+    # Spectra 6 hardware nibbles: [0x0, 0x1, 0x2, 0x3, 0x5, 0x6]
+    # Packed pairs: (0x0, 0x1) -> 0x01, (0x2, 0x3) -> 0x23, (0x5, 0x6) -> 0x56
+    img = Image.new("P", (6, 1))
+    for x in range(6):
+        img.putpixel((x, 0), x)
+
+    assert ic.convert_to_bytes(img) == bytes([0x01, 0x23, 0x56])
+
+
+def test_save_ink_file_exact_size_and_structure(tmp_path: Path) -> None:
+    img = Image.new("P", (800, 480), color=1)  # solid white
+    out_path = tmp_path / "test.ink"
+    ic.save_ink_file(img, out_path)
+
+    data = out_path.read_bytes()
+    assert len(data) == 16 + 192_000
+    assert data[:4] == b"INK6"
+    assert data[16:] == bytes([0x11]) * 192_000
