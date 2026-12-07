@@ -1,5 +1,7 @@
 import argparse
 from pathlib import Path
+
+import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 try:
@@ -52,6 +54,55 @@ def sharpen_image(image: Image.Image) -> Image.Image:
     Apply a subtle unsharp mask to restore edge crispness after downscaling.
     """
     return image.filter(ImageFilter.UnsharpMask(radius=1, percent=80, threshold=3))
+
+
+def _box_sum(arr: np.ndarray, k: int) -> np.ndarray:
+    """Compute k x k sliding-window sums over axes (0, 1) using a summed-area table."""
+    pad_width = ((1, 0), (1, 0)) + ((0, 0),) * (arr.ndim - 2)
+    sat = np.pad(arr, pad_width, mode="constant").cumsum(axis=0).cumsum(axis=1)
+    return sat[k:, k:] - sat[:-k, k:] - sat[k:, :-k] + sat[:-k, :-k]
+
+
+def apply_painted_effect(
+    image: Image.Image,
+    radius: int = 1,
+    strength: float = 0.35,
+) -> Image.Image:
+    """
+    Apply a Kuwahara oil-painting filter blended with the original image to soften
+    micro-texture into subtle brushstroke-like regions while preserving sharp edges.
+    """
+    rgb = image.convert("RGB")
+    s = max(0.0, min(1.0, strength))
+    if radius <= 0 or s == 0.0:
+        return rgb
+
+    arr = np.asarray(rgb, dtype=np.float64)
+    h, w, _ = arr.shape
+    k = radius + 1
+    area = float(k * k)
+
+    padded = np.pad(arr, ((radius, radius), (radius, radius), (0, 0)), mode="edge")
+    lum = 0.299 * padded[..., 0] + 0.587 * padded[..., 1] + 0.114 * padded[..., 2]
+
+    mean_rgb = _box_sum(padded, k) / area
+    mean_lum = _box_sum(lum, k) / area
+    var_lum = _box_sum(lum * lum, k) / area - mean_lum * mean_lum
+
+    quad_slices = (
+        (slice(0, h), slice(0, w)),
+        (slice(0, h), slice(radius, radius + w)),
+        (slice(radius, radius + h), slice(0, w)),
+        (slice(radius, radius + h), slice(radius, radius + w)),
+    )
+
+    quad_vars = np.stack([var_lum[ys, xs] for ys, xs in quad_slices], axis=0)
+    quad_means = np.stack([mean_rgb[ys, xs] for ys, xs in quad_slices], axis=0)
+
+    best = np.argmin(quad_vars, axis=0)
+    kuwahara = np.take_along_axis(quad_means, best[None, ..., None], axis=0)[0]
+    out = kuwahara * s + arr * (1.0 - s)
+    return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8))
 
 
 def lift_shadows(image: Image.Image, gamma: float = 0.85) -> Image.Image:
@@ -217,6 +268,26 @@ def main() -> None:
         help="Also save a dithered PNG preview alongside each .ink file.",
     )
 
+    parser.add_argument(
+        "--painted",
+        action="store_true",
+        help="Apply a Kuwahara painterly filter and richer color grading before dithering.",
+    )
+
+    parser.add_argument(
+        "--paint-radius",
+        type=int,
+        default=1,
+        help="Brush radius for --painted mode (default: 1; try 2-3 for bolder strokes).",
+    )
+
+    parser.add_argument(
+        "--paint-strength",
+        type=float,
+        default=0.35,
+        help="Blend strength for --painted mode from 0.0 to 1.0 (default: 0.35).",
+    )
+
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
 
@@ -232,9 +303,18 @@ def main() -> None:
     for src in files:
         with Image.open(src) as img:
             processed = resize_image(img)
-            processed = sharpen_image(processed)
-            processed = lift_shadows(processed)
-            processed = enhance_for_eink(processed)
+            if args.painted:
+                processed = apply_painted_effect(
+                    processed,
+                    radius=args.paint_radius,
+                    strength=args.paint_strength,
+                )
+                processed = lift_shadows(processed)
+                processed = enhance_for_eink(processed)
+            else:
+                processed = sharpen_image(processed)
+                processed = lift_shadows(processed)
+                processed = enhance_for_eink(processed)
             dithered = convert_to_ink_format(processed)
 
             ink_path = args.output / f"{src.stem}{FILE_EXTENSION}"

@@ -85,3 +85,18 @@ def test_save_ink_file_exact_size_and_structure(tmp_path: Path) -> None:
     assert len(data) == 16 + 192_000
     assert data[:4] == b"INK6"
     assert data[16:] == bytes([0x11]) * 192_000
+
+
+def test_apply_painted_effect_preserves_shape_and_sharp_edges() -> None:
+    # Left half pure red, right half pure blue -> Kuwahara should keep the edge crisp
+    img = Image.new("RGB", (40, 20), (255, 0, 0))
+    for y in range(20):
+        for x in range(20, 40):
+            img.putpixel((x, y), (0, 0, 255))
+
+    out = ic.apply_painted_effect(img, radius=3)
+    assert out.size == (40, 20)
+    assert out.mode == "RGB"
+    # Pixels right on either side of the boundary remain unblurred
+    assert out.getpixel((19, 10)) == (255, 0, 0)
+    assert out.getpixel((20, 10)) == (0, 0, 255)
