@@ -23,7 +23,10 @@
 #include <driver/spi_master.h>
 
 typedef struct spectra6_ {
-    spi_host
+    spi_device_handle_t spi_host;
+    uint32_t            clock_speed; 
+    uint
+
 
 } spectra_6_t;
 

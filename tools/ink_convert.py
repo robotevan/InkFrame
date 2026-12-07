@@ -1,8 +1,15 @@
 import argparse
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+from palette_config import (
+    DEFAULT_DESATURATED_PALETTE,
+    DEFAULT_PALETTE_PATH,
+    load_palette_config,
+)
 
 try:
     import pillow_heif
@@ -31,14 +38,7 @@ SATURATED_PALETTE = [
     (0, 255, 0),      # 5: Green  (0x6)
 ]
 
-DESATURATED_PALETTE = [
-    (0, 0, 0),        # 0: Black  (0x0)
-    (161, 164, 165),  # 1: White  (0x1)
-    (208, 190, 71),   # 2: Yellow (0x2)
-    (156, 72, 75),    # 3: Red    (0x3)
-    (61, 59, 94),     # 4: Blue   (0x5)
-    (58, 91, 70),     # 5: Green  (0x6)
-]
+DESATURATED_PALETTE = DEFAULT_DESATURATED_PALETTE
 
 
 def resize_image(image: Image.Image) -> Image.Image:
@@ -127,13 +127,17 @@ def enhance_for_eink(
     return image
 
 
-def build_spectra6_palette(palette_saturation: float = 0.5) -> Image.Image:
+def build_spectra6_palette(
+    palette_saturation: float = 0.5,
+    desaturated_palette: Optional[list[tuple[int, int, int]]] = None,
+) -> Image.Image:
     """
     Build a 6-color Pillow palette image blended between measured (0.0) and idealized (1.0) RGB.
     """
+    base_desat = desaturated_palette if desaturated_palette is not None else DESATURATED_PALETTE
     s = max(0.0, min(1.0, palette_saturation))
     flat: list[int] = []
-    for sat, desat in zip(SATURATED_PALETTE, DESATURATED_PALETTE):
+    for sat, desat in zip(SATURATED_PALETTE, base_desat):
         r = int(round(sat[0] * s + desat[0] * (1.0 - s)))
         g = int(round(sat[1] * s + desat[1] * (1.0 - s)))
         b = int(round(sat[2] * s + desat[2] * (1.0 - s)))
@@ -150,12 +154,13 @@ def build_spectra6_palette(palette_saturation: float = 0.5) -> Image.Image:
 def convert_to_ink_format(
     image: Image.Image,
     palette_saturation: float = 0.5,
+    desaturated_palette: Optional[list[tuple[int, int, int]]] = None,
 ) -> Image.Image:
     """
     Apply Floyd-Steinberg dithering to map an RGB image to the 6-color Spectra 6 palette.
     Returns a "P" mode image whose pixel values are palette indices 0..5.
     """
-    palette_image = build_spectra6_palette(palette_saturation)
+    palette_image = build_spectra6_palette(palette_saturation, desaturated_palette)
     return image.convert("RGB").quantize(
         palette=palette_image,
         dither=Image.Dither.FLOYDSTEINBERG,
@@ -288,8 +293,16 @@ def main() -> None:
         help="Blend strength for --painted mode from 0.0 to 1.0 (default: 0.35).",
     )
 
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_PALETTE_PATH,
+        help=f"Path to palette YAML config (default: {DEFAULT_PALETTE_PATH}).",
+    )
+
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    calibrated_palette = load_palette_config(args.config)
 
     if args.file:
         files = [args.file]
@@ -315,7 +328,10 @@ def main() -> None:
                 processed = sharpen_image(processed)
                 processed = lift_shadows(processed)
                 processed = enhance_for_eink(processed)
-            dithered = convert_to_ink_format(processed)
+            dithered = convert_to_ink_format(
+                processed,
+                desaturated_palette=calibrated_palette,
+            )
 
             ink_path = args.output / f"{src.stem}{FILE_EXTENSION}"
             save_ink_file(dithered, ink_path)

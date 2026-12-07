@@ -4,6 +4,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Local calibration config
+tools/palette.yaml
+
 # ESP-IDF
 firmware/build/
 firmware/sdkconfig
