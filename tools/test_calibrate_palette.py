@@ -1,3 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Copyright (C) 2026 Evan Pelletier
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 from pathlib import Path
 
 from PIL import Image
@@ -76,3 +93,15 @@ def test_palette_config_falls_back_to_defaults_and_overwrites(tmp_path: Path) ->
     pc.save_palette_config(custom, cfg)
     assert cfg.exists()
     assert pc.load_palette_config(cfg) == custom
+
+
+def test_build_calibration_image_bands() -> None:
+    img = cp.build_calibration_image(600, 300, orientation="vertical")
+    assert img.mode == "P"
+    assert img.size == (600, 300)
+    for i in range(6):
+        assert img.getpixel((i * 100 + 50, 150)) == i
+
+    img_h = cp.build_calibration_image(600, 300, orientation="horizontal")
+    for i in range(6):
+        assert img_h.getpixel((300, i * 50 + 25)) == i

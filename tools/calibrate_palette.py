@@ -1,3 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Copyright (C) 2026 Evan Pelletier
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import argparse
 from pathlib import Path
 
@@ -22,6 +39,62 @@ COLOR_LABELS = [
     ("Blue", 0x5),
     ("Green", 0x6),
 ]
+
+# Pure RGB values matching inky_e673's 6-color palette indices 0..5
+PURE_PALETTE_RGB = [
+    (0, 0, 0),
+    (255, 255, 255),
+    (255, 255, 0),
+    (255, 0, 0),
+    (0, 0, 255),
+    (0, 255, 0),
+]
+
+
+def build_calibration_image(
+    width: int = 800,
+    height: int = 480,
+    orientation: str = "vertical",
+) -> Image.Image:
+    """
+    Build a 6-band calibration image (1/6th per Spectra 6 color, zero dithering)
+    in 'P' mode with indices 0..5 (Black, White, Yellow, Red, Blue, Green).
+    """
+    if orientation not in ("vertical", "horizontal"):
+        raise ValueError("orientation must be 'vertical' or 'horizontal'")
+
+    img = Image.new("P", (width, height))
+    flat_palette = [c for rgb in PURE_PALETTE_RGB for c in rgb]
+    img.putpalette(flat_palette)
+
+    num_bands = len(COLOR_LABELS)
+    for i in range(num_bands):
+        if orientation == "vertical":
+            x0 = int(round(i * width / num_bands))
+            x1 = int(round((i + 1) * width / num_bands))
+            img.paste(i, (x0, 0, x1, height))
+        else:
+            y0 = int(round(i * height / num_bands))
+            y1 = int(round((i + 1) * height / num_bands))
+            img.paste(i, (0, y0, width, y1))
+
+    return img
+
+
+def display_calibration_pattern(orientation: str = "vertical") -> None:
+    """Display the 6-band calibration pattern on a connected Pimoroni Inky display."""
+    try:
+        from inky.auto import auto
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'inky' library is required for --display (install on Raspberry Pi via "
+            "pip install -r tools/requirements.txt)."
+        ) from exc
+
+    display = auto()
+    img = build_calibration_image(display.width, display.height, orientation=orientation)
+    display.set_image(img)
+    display.show()
 
 
 def extract_palette(
@@ -111,12 +184,17 @@ def main() -> None:
             "display (Black, White, Yellow, Red, Blue, Green)."
         )
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
         "-f",
         "--file",
         type=Path,
-        required=True,
         help="Path to the cropped photo of the 6-color display.",
+    )
+    mode_group.add_argument(
+        "--display",
+        action="store_true",
+        help="Put a connected Pimoroni Inky display into calibration mode (show 6 color bands).",
     )
     parser.add_argument(
         "--orientation",
@@ -149,6 +227,11 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+
+    if args.display:
+        display_calibration_pattern(orientation=args.orientation)
+        print("Calibration pattern displayed (Black, White, Yellow, Red, Blue, Green).")
+        return
 
     with Image.open(args.file) as img:
         palette, boxes = extract_palette(

@@ -1,0 +1,58 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Copyright (C) 2026 Evan Pelletier
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef __BOARD_CONFIG_H__
+#define __BOARD_CONFIG_H__
+
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+
+/* Optional VBAT ADC (ADC1_CH0, via 2:1 resistor divider) */
+#define PIN_VBAT_ADC                GPIO_NUM_1
+
+/* Buttons (RTC GPIOs, active-low to GND, internal RTC pull-up) */
+#define PIN_BTN_NEXT                GPIO_NUM_2
+#define PIN_BTN_ORIENT              GPIO_NUM_4
+#define PIN_BTN_PREV                GPIO_NUM_5
+#define PIN_BTN_EXTRA               GPIO_NUM_6
+
+/* E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13) */
+#define EPD_SPI_HOST                SPI2_HOST
+#define EPD_SPI_CLOCK_HZ            (10 * 1000 * 1000)
+#define PIN_EPD_BUSY                GPIO_NUM_8
+#define PIN_EPD_RST                 GPIO_NUM_9
+#define PIN_EPD_DC                  GPIO_NUM_10
+#define PIN_EPD_CS                  GPIO_NUM_11
+#define PIN_EPD_MOSI                GPIO_NUM_12
+#define PIN_EPD_SCLK                GPIO_NUM_13
+
+/* microSD Card (SPI3) */
+#define SD_SPI_HOST                 SPI3_HOST
+#define SD_SPI_CLOCK_KHZ            10000
+#define SD_MOUNT_POINT              "/sdcard"
+#define PIN_SD_CS                   GPIO_NUM_14
+#define PIN_SD_MOSI                 GPIO_NUM_15
+#define PIN_SD_SCLK                 GPIO_NUM_16
+#define PIN_SD_MISO                 GPIO_NUM_17
+
+/* Runtime defaults */
+#define DEFAULT_REFRESH_INTERVAL_MIN 60
+
+/* endif __BOARD_CONFIG_H__ */
+#endif
