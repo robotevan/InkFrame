@@ -1,8 +1,8 @@
 # InkFrame — Wiring & Pinout Guide
 
-Target MCU: **ESP32-S3FH4R2** (4 MB Quad Flash, 2 MB Quad PSRAM, native USB-Serial/JTAG).
+Target MCU: **ESP32-S3 dev board with 13 exposed GPIOs** (4 MB flash; PSRAM is not required and the firmware builds with it off).
 
-All pins are assigned cleanly so all 6 e-ink display signals sit together on one side (`GPIO8`–`GPIO13`), skipping `GPIO0`/`GPIO3` strapping pins and leaving `GPIO19`/`GPIO20` free for USB-C flashing and monitoring.
+The 13 available GPIOs are allocated so all six e-ink signals stay together on `GPIO8`–`GPIO13`, and the microSD card shares that SPI bus. `GPIO19`/`GPIO20` remain native USB for flashing and monitoring.
 
 ---
 
@@ -15,6 +15,12 @@ All pins are assigned cleanly so all 6 e-ink display signals sit together on one
 | ESP32-S3 `3V3` | Inky 40-pin **Pin 1** (or **Pin 17**) | 3.3V rail |
 | ESP32-S3 `3V3` | microSD Breakout `VCC` / `3V3` | Must be a **3.3V-native** breakout |
 | ESP32-S3 `GND` | Inky **Pin 6** (or any GND) + microSD `GND` | Shared ground |
+
+> **5 V is not used by the display.** The 7.3" 2025 schematic (PIM773) shows the
+> panel FPC (pins 3, 38, 40 = `3V3`) and both on-board boost converters running
+> from `3V3`. The only 5 V net is the Pi-header pass-through to the expansion
+> header `JP2`. The QW/ST connectors are also 3.3 V. Do **not** connect 5 V to
+> the ESP32 `3V3` pin.
 
 ---
 
@@ -35,16 +41,20 @@ All 6 display signals sit consecutively on one side of the ESP32-S3 board.
 
 ---
 
-## 3. microSD Card Breakout (`SPI3`)
+## 3. microSD Card Breakout (shares `SPI2` with the display)
 
-Dedicated SPI bus so SD reads and display DMA never contend on the same bus.
+The 13-pin board does not have four spare GPIOs for a second SPI bus, so the card shares the display's `MOSI`/`SCLK`. Only `CS` and `MISO` are additional pins.
 
 | ESP32-S3 Pin | Signal | microSD Breakout | Notes |
 | :---: | :--- | :--- | :--- |
-| **`GPIO14`** | `SD_CS` | `CS` | Chip select (active-low) |
-| **`GPIO15`** | `SD_MOSI` | `MOSI` / `DI` | SPI3 MOSI |
-| **`GPIO16`** | `SD_SCLK` | `SCK` / `CLK` | SPI3 SCLK |
-| **`GPIO17`** | `SD_MISO` | `MISO` / `DO` | SPI3 MISO |
+| **`GPIO7`** | `SD_CS` | `CS` | Chip select (active-low, idle high) |
+| **`GPIO3`** | `SD_MISO` | `MISO` / `DO` | Shared SPI2 MISO (input; high-Z when `SD_CS` is high) |
+| **`GPIO12`** | `SD_MOSI` | `MOSI` / `DI` | Shared with `EPD_MOSI` |
+| **`GPIO13`** | `SD_SCLK` | `SCK` / `CLK` | Shared with `EPD_SCLK` |
+
+> The SD driver must attach to the already-initialized `SPI2` bus with `spi_bus_add_device()`; calling `spi_bus_initialize()` again will fail. The EPD driver holds the bus during the DTM1 burst, so a card transfer issued then waits for it to finish.
+>
+> **Do not use the Inky HAT's `CE1` (40-pin pin 26) as `SD_CS`.** On the PIM773 schematic, `CE1` is the HAT EEPROM's write-protect, not a free chip select. Wire `SD_CS` (`GPIO7`) directly to the microSD breakout. The HAT's `MISO` (pin 21), `MOSI` (pin 19), and `SCLK` (pin 23) are safe to tap.
 
 ---
 
@@ -74,9 +84,10 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 ## 6. Reserved Pins (Do Not Use)
 
 - **`GPIO0`**: BOOT strapping pin (must remain HIGH at boot).
-- **`GPIO3`**: JTAG strapping pin (skipped to avoid boot quirks).
 - **`GPIO19`, `GPIO20`**: Native USB-Serial/JTAG (`USB_D-` / `USB_D+`) for flashing and serial monitor.
-- **`GPIO26`–`GPIO32`**: Internal Quad SPI Flash & PSRAM on `ESP32-S3FH4R2`.
+- **`GPIO26`–`GPIO32`**: SPI flash (and PSRAM, if fitted). Never use these.
+
+> **`GPIO3` is used for `SD_MISO`.** It is a JTAG-source strapping pin only at reset; with `SD_CS` high, the card leaves MISO high-Z during boot, so it does not change the boot mode.
 
 ---
 
@@ -105,10 +116,30 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 #define PIN_EPD_MOSI        GPIO_NUM_12
 #define PIN_EPD_SCLK        GPIO_NUM_13
 
-/* microSD Card (SPI3) */
-#define SD_SPI_HOST         SPI3_HOST
-#define PIN_SD_CS           GPIO_NUM_14
-#define PIN_SD_MOSI         GPIO_NUM_15
-#define PIN_SD_SCLK         GPIO_NUM_16
-#define PIN_SD_MISO         GPIO_NUM_17
+/* microSD Card — shares SPI2 with the EPD */
+#define SD_SPI_HOST         EPD_SPI_HOST
+#define PIN_SD_CS           GPIO_NUM_7
+#define PIN_SD_MOSI         PIN_EPD_MOSI
+#define PIN_SD_SCLK         PIN_EPD_SCLK
+#define PIN_SD_MISO         GPIO_NUM_3
 ```
+
+---
+
+## 8. GPIO Allocation Summary (13 pins)
+
+| GPIO | Function | Notes |
+| :---: | :--- | :--- |
+| **1** | `VBAT_ADC` | 2:1 divider (470 kΩ / 470 kΩ) |
+| **2** | `BTN_NEXT` | Active-low, internal pull-up |
+| **3** | `SD_MISO` | Shared SPI2; input |
+| **4** | `BTN_ORIENT` | Active-low, internal pull-up |
+| **5** | `BTN_PREV` | Active-low, internal pull-up |
+| **6** | `BTN_EXTRA` | Active-low, internal pull-up |
+| **7** | `SD_CS` | Active-low, idle high |
+| **8** | `EPD_BUSY` | Active-low |
+| **9** | `EPD_RST` | Active-low reset |
+| **10** | `EPD_DC` | Command/data |
+| **11** | `EPD_CS` | Active-low |
+| **12** | `EPD_MOSI` + `SD_MOSI` | Shared SPI2 |
+| **13** | `EPD_SCLK` + `SD_SCLK` | Shared SPI2 |

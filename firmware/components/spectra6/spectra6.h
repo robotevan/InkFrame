@@ -21,6 +21,7 @@
 #define __SPECTRA6_H__
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -28,6 +29,7 @@
 
 #define SPECTRA6_WIDTH              800
 #define SPECTRA6_HEIGHT             480
+#define SPECTRA6_MAX_COLOUR         6
 #define SPECTRA6_DEFAULT_TIMEOUT_MS 40000
 
 /* Native 4-bit Spectra 6 pixel nibbles (0x4 is unused) */
@@ -38,7 +40,7 @@ typedef enum {
     SPECTRA6_RED    = 0x3,
     SPECTRA6_BLUE   = 0x5,
     SPECTRA6_GREEN  = 0x6,
-} spectra6_color_t;
+} spectra6_colour_t;
 
 /* Optional hook to wait for BUSY pin (e.g., light sleep in battery apps) */
 typedef esp_err_t (*spectra6_wait_busy_cb_t)(gpio_num_t busy_gpio,
@@ -50,6 +52,7 @@ typedef struct spectra6_config_st {
     int                     clock_speed_hz;  /* SPI clock in Hz */
 
     gpio_num_t              mosi_gpio;
+    gpio_num_t              miso_gpio;       /* shared-bus MISO; GPIO_NUM_NC if unused */
     gpio_num_t              sclk_gpio;
     gpio_num_t              cs_gpio;
     gpio_num_t              dc_gpio;
@@ -57,15 +60,18 @@ typedef struct spectra6_config_st {
     gpio_num_t              busy_gpio;
 
     uint32_t                busy_timeout_ms; /* 0 = SPECTRA6_DEFAULT_TIMEOUT_MS */
-    spectra6_color_t        border_color;
+    spectra6_colour_t       border_colour;
 
     spectra6_wait_busy_cb_t wait_busy_cb;    /* Optional; NULL = default wait */
     void                   *user_ctx;
 } spectra6_config_t;
 
 typedef struct spectra6_st {
-    spi_device_handle_t     spi;
+    spi_device_handle_t     spi;             /* SPI device attached to the panel */
 
+    gpio_num_t              mosi_gpio;
+    gpio_num_t              sclk_gpio;
+    gpio_num_t              cs_gpio;
     gpio_num_t              dc_gpio;
     gpio_num_t              rst_gpio;
     gpio_num_t              busy_gpio;
@@ -73,7 +79,7 @@ typedef struct spectra6_st {
     uint16_t                width;
     uint16_t                height;
     uint32_t                busy_timeout_ms;
-    spectra6_color_t        border_color;
+    spectra6_colour_t       border_colour;
 
     spectra6_wait_busy_cb_t wait_busy_cb;
     void                   *user_ctx;
@@ -84,7 +90,15 @@ typedef struct spectra6_st {
 
 esp_err_t
 spectra6_init(spectra6_t *spectra, const spectra6_config_t *config);
-              
+
+esp_err_t
+spectra6_refresh(spectra6_t *spectra);
+
+esp_err_t
+spectra6_callibrate(spectra6_t *spectra);
+
+esp_err_t
+spectra6_fill(spectra6_t *spectra, spectra6_colour_t colour);
 
 esp_err_t
 spectra6_set_deepsleep(void);

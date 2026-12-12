@@ -32,7 +32,14 @@
 #define PIN_BTN_PREV                GPIO_NUM_5
 #define PIN_BTN_EXTRA               GPIO_NUM_6
 
-/* E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13) */
+/*
+ * E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13)
+ *
+ * These are NOT the ESP32-S3 SPI2 IOMUX pins (9-14). ESP-IDF detects the
+ * mismatch and routes SPI2 through the GPIO matrix, which is fine at 10 MHz
+ * and keeps all six display signals together. The manual CS/DC/RST pins are
+ * plain GPIOs and do not conflict with the peripheral's default IOMUX pins.
+ */
 #define EPD_SPI_HOST                SPI2_HOST
 #define EPD_SPI_CLOCK_HZ            (10 * 1000 * 1000)
 #define PIN_EPD_BUSY                GPIO_NUM_8
@@ -42,14 +49,20 @@
 #define PIN_EPD_MOSI                GPIO_NUM_12
 #define PIN_EPD_SCLK                GPIO_NUM_13
 
-/* microSD Card (SPI3) */
-#define SD_SPI_HOST                 SPI3_HOST
+/*
+ * microSD Card — shares SPI2 with the EPD (13-pin board has no room for a
+ * second bus). MOSI/SCLK are the EPD's; only CS and MISO are extra.
+ *
+ * The SD driver must attach to the already-initialized SPI2 bus with
+ * spi_bus_add_device(); do not call spi_bus_initialize() for SPI2 again.
+ */
+#define SD_SPI_HOST                 EPD_SPI_HOST
 #define SD_SPI_CLOCK_KHZ            10000
 #define SD_MOUNT_POINT              "/sdcard"
-#define PIN_SD_CS                   GPIO_NUM_14
-#define PIN_SD_MOSI                 GPIO_NUM_15
-#define PIN_SD_SCLK                 GPIO_NUM_16
-#define PIN_SD_MISO                 GPIO_NUM_17
+#define PIN_SD_CS                   GPIO_NUM_7
+#define PIN_SD_MOSI                 PIN_EPD_MOSI
+#define PIN_SD_SCLK                 PIN_EPD_SCLK
+#define PIN_SD_MISO                 GPIO_NUM_3
 
 /* Runtime defaults */
 #define DEFAULT_REFRESH_INTERVAL_MIN 60

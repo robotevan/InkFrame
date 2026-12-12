@@ -7,6 +7,10 @@ __pycache__/
 # Local calibration config
 tools/palette.yaml
 
+# Generated .ink images / conversion output
+*.ink
+out.ink/
+
 # ESP-IDF
 firmware/build/
 firmware/sdkconfig

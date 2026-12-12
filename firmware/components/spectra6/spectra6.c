@@ -21,6 +21,10 @@
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "hal/spi_types.h"
 
 static const char *TAG = "spectra6";
@@ -59,6 +63,322 @@ static const char *TAG = "spectra6";
 #define EL673_PTLW_ENABLE       0x01
 #define EL673_CDI_BORDER_FLOAT  0xFF
 
+/* Internal helper prototypes */
+static esp_err_t
+spectra6_spi_tx_byte(spectra6_t *spectra, uint8_t byte);
+
+static esp_err_t
+spectra6_spi_tx_buf(spectra6_t *spectra, const uint8_t *data, size_t len);
+
+static esp_err_t
+spectra6_send_cmd(spectra6_t *spectra, uint8_t cmd);
+
+static esp_err_t
+spectra6_send_cmd_data(spectra6_t *spectra, uint8_t cmd,
+                       const uint8_t *data, size_t len);
+
+static esp_err_t
+spectra6_wait_busy(spectra6_t *spectra, uint32_t timeout_ms);
+
+static esp_err_t
+spectra6_reset(spectra6_t *spectra);
+
+static esp_err_t
+spectra6_panel_init(spectra6_t *spectra);
+
+static esp_err_t
+spectra6_spi_tx_byte (spectra6_t *spectra, uint8_t byte)
+{
+    esp_err_t rc = ESP_OK;
+    spi_transaction_t t = {0};
+
+    t.length     = 8; /* 1 byte = 8 bits */
+    t.flags      = SPI_TRANS_USE_TXDATA;
+    t.tx_data[0] = byte;
+
+    rc = spi_device_polling_transmit(spectra->spi, &t);
+    return rc;
+}
+
+static esp_err_t
+spectra6_spi_tx_buf (spectra6_t *spectra, const uint8_t *data, size_t len)
+{
+    esp_err_t rc = ESP_OK;
+    spi_transaction_t t = {0};
+
+    if (len == 0) {
+        return ESP_OK;
+    }
+
+    t.length    = len * 8; /* bits, not bytes */
+    t.tx_buffer = data;
+
+    rc = spi_device_polling_transmit(spectra->spi, &t);
+    return rc;
+}
+
+static esp_err_t
+spectra6_send_cmd (spectra6_t *spectra, uint8_t cmd)
+{
+    return spectra6_send_cmd_data(spectra, cmd, NULL, 0);
+}
+
+static esp_err_t
+spectra6_send_cmd_data (spectra6_t *spectra, uint8_t cmd,
+                        const uint8_t *data, size_t len)
+{
+    esp_err_t rc = ESP_OK;
+
+    if (spectra == NULL || (data == NULL && len > 0)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Hold CS low across both command byte and its data payload */
+    gpio_set_level(spectra->cs_gpio, 0);
+    gpio_set_level(spectra->dc_gpio, 0);
+
+    rc = spectra6_spi_tx_byte(spectra, cmd);
+    if (rc == ESP_OK && len > 0) {
+        gpio_set_level(spectra->dc_gpio, 1);
+        rc = spectra6_spi_tx_buf(spectra, data, len);
+    }
+
+    gpio_set_level(spectra->cs_gpio, 1);
+    gpio_set_level(spectra->dc_gpio, 0);
+
+    if (rc != ESP_OK) {
+        ESP_LOGD(TAG, "send_cmd_data(0x%02X, %u bytes) failed: %s",
+                 cmd, (unsigned)len, esp_err_to_name(rc));
+    }
+
+    return rc;
+}
+
+static esp_err_t
+spectra6_wait_busy (spectra6_t *spectra, uint32_t timeout_ms)
+{
+    int64_t start_us = 0;
+    int64_t elapsed_ms = 0;
+    int prev_level = 1;
+    int level = 1;
+    uint32_t next_log_ms = 5000;
+
+    if (spectra == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (spectra->wait_busy_cb != NULL) {
+        return spectra->wait_busy_cb(spectra->busy_gpio, timeout_ms,
+                                     spectra->user_ctx);
+    }
+
+    /*
+     * Pimoroni's _busy_wait(): if BUSY is high, assume the panel is not
+     * driving the line and wait out the full timeout. We keep sampling while
+     * we wait, so a late assert is caught, logged, and waited out. The total
+     * timeout is unchanged.
+     */
+    start_us   = esp_timer_get_time();
+    prev_level = gpio_get_level(spectra->busy_gpio);
+
+    for (;;) {
+        level = gpio_get_level(spectra->busy_gpio);
+        if (level != prev_level) {
+            elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+            ESP_LOGI(TAG, "BUSY %d -> %d at %lld ms",
+                     prev_level, level, (long long)elapsed_ms);
+            prev_level = level;
+        }
+
+        elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+        if (elapsed_ms >= (int64_t)timeout_ms) {
+            if (prev_level == 0) {
+                ESP_LOGW(TAG, "wait_busy timed out after %lu ms (BUSY still low), continuing",
+                         (unsigned long)timeout_ms);
+            }
+            return ESP_OK;
+        }
+
+        if (timeout_ms >= 5000 && elapsed_ms >= (int64_t)next_log_ms) {
+            ESP_LOGI(TAG, "wait_busy %lld/%lu ms (BUSY=%d)",
+                     (long long)elapsed_ms, (unsigned long)timeout_ms,
+                     prev_level);
+            next_log_ms += 5000;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static esp_err_t
+spectra6_reset (spectra6_t *spectra)
+{
+    int64_t start_us = 0;
+    int64_t elapsed_ms = 0;
+    int prev_level = 1;
+    int level = 1;
+    bool saw_low = false;
+    uint32_t samples = 0;
+
+    if (spectra == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /*
+     * Match Pimoroni's InkyE673.setup(): RST low 30 ms, RST high 30 ms,
+     * then a 300 ms BUSY wait. The watch below covers both the 30 ms high
+     * time and the timeout, so a short boot pulse can't hide in the gap.
+     */
+    gpio_set_level(spectra->rst_gpio, 0);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    ESP_LOGI(TAG, "RST low: BUSY=%d", gpio_get_level(spectra->busy_gpio));
+
+    gpio_set_level(spectra->rst_gpio, 1);
+    ESP_LOGI(TAG, "RST high: BUSY=%d", gpio_get_level(spectra->busy_gpio));
+
+    start_us   = esp_timer_get_time();
+    prev_level = gpio_get_level(spectra->busy_gpio);
+    saw_low    = (prev_level == 0);
+
+    while ((esp_timer_get_time() - start_us) < 330000) {
+        level = gpio_get_level(spectra->busy_gpio);
+        if (level != prev_level) {
+            elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+            ESP_LOGI(TAG, "BUSY %d -> %d after reset at %lld ms",
+                     prev_level, level, (long long)elapsed_ms);
+            prev_level = level;
+            if (level == 0) {
+                saw_low = true;
+            }
+        }
+
+        esp_rom_delay_us(250);
+
+        /* Yield every ~100 ms so the IDLE task keeps the WDT fed */
+        if ((++samples % 400U) == 0U) {
+            vTaskDelay(1);
+        }
+    }
+
+    ESP_LOGI(TAG, "Reset BUSY watch: end=%d saw_low=%d",
+             prev_level, (int)saw_low);
+
+    if (prev_level == 0) {
+        return spectra6_wait_busy(spectra, 300);
+    }
+
+    return ESP_OK;
+}
+
+static esp_err_t
+spectra6_panel_init (spectra6_t *spectra)
+{
+    esp_err_t rc = ESP_OK;
+    uint8_t cdi_val = 0;
+    static const uint8_t cmdh[]  = { 0x49, 0x55, 0x20, 0x08, 0x09, 0x18 };
+    static const uint8_t pwr[]   = { 0x3F };
+    static const uint8_t psr[]   = { 0x5F, 0x69 };
+    static const uint8_t btst1[] = { 0x40, 0x1F, 0x1F, 0x2C };
+    static const uint8_t btst3[] = { 0x6F, 0x1F, 0x1F, 0x22 };
+    static const uint8_t btst2[] = { 0x6F, 0x1F, 0x17, 0x17 };
+    static const uint8_t pofs[]  = { 0x00, 0x54, 0x00, 0x44 };
+    static const uint8_t tcon[]  = { 0x02, 0x00 };
+    static const uint8_t pll[]   = { EL673_PLL_NORMAL };
+    static const uint8_t tres[]  = { 0x03, 0x20, 0x01, 0xE0 }; /* 800 x 480 */
+    static const uint8_t pws[]   = { 0x2F };
+    static const uint8_t vdcs[]  = { 0x01 };
+
+    if (spectra == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cdi_val = (uint8_t)((spectra->border_colour << 5) | 0x1F);
+
+    /* 1. Hardware reset the EL673 controller and wait until BUSY goes high */
+    rc = spectra6_reset(spectra);
+    if (rc != ESP_OK) {
+        ESP_LOGD(TAG, "Panel reset failed: %s", esp_err_to_name(rc));
+        return rc;
+    }
+
+    /* 2. CMDH (0xAA): Unlock vendor-specific EL673 configuration registers */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_CMDH, cmdh, sizeof(cmdh));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 3. PWR (0x01): Enable internal DC/DC power rails (VGH, VGL, VDH, VDL) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_PWR, pwr, sizeof(pwr));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 4. PSR (0x00): Panel setting (scan direction, OTP LUT, booster on) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_PSR, psr, sizeof(psr));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 5. BTST1 (0x05): Booster soft-start phase 1 drive strength & timing */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_BTST1, btst1, sizeof(btst1));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 6. BTST3 (0x08): Booster soft-start phase 3 drive strength & timing */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_BTST3, btst3, sizeof(btst3));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 7. BTST2 (0x06): Initial booster soft-start phase 2 (updated again after PON) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_BTST2, btst2, sizeof(btst2));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 8. POFS (0x03): Power-off sequence timing for clean rail discharge */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_POFS, pofs, sizeof(pofs));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 9. TCON (0x60): Source-to-gate non-overlap timing control */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_TCON, tcon, sizeof(tcon));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 10. PLL (0x30): Set frame rate (dynamic rate for best color saturation) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_PLL, pll, sizeof(pll));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 11. CDI (0x50): VCOM and data interval / border colour setting */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_CDI, &cdi_val, sizeof(cdi_val));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 12. TRES (0x61): Configure active display resolution (800 x 480) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_TRES, tres, sizeof(tres));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 13. PWS (0xE3): Power-saving mode timing for VCOM and source drivers */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_PWS, pws, sizeof(pws));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* 14. VDCS (0x82): VCOM DC setting */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_VDCS, vdcs, sizeof(vdcs));
+
+    return rc;
+}
+
 esp_err_t
 spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
 {
@@ -78,8 +398,10 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
              config->mosi_gpio, config->sclk_gpio, config->cs_gpio,
              config->dc_gpio, config->rst_gpio, config->busy_gpio);
 
-    /* initialize gpio output */
-    out_cfg.pin_bit_mask = (1ULL << config->dc_gpio) | (1ULL << config->rst_gpio);
+    /* initialize gpio output (CS, DC, RST) */
+    out_cfg.pin_bit_mask = (1ULL << config->cs_gpio) |
+                           (1ULL << config->dc_gpio) |
+                           (1ULL << config->rst_gpio);
     out_cfg.mode         = GPIO_MODE_OUTPUT;
     out_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
     out_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -91,13 +413,14 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
         return rc;
     }
 
+    gpio_set_level(config->cs_gpio, 1);
     gpio_set_level(config->dc_gpio, 0);
     gpio_set_level(config->rst_gpio, 1);
 
     /* initialize gpio input */
     in_cfg.pin_bit_mask  = (1ULL << config->busy_gpio);
     in_cfg.mode          = GPIO_MODE_INPUT;
-    in_cfg.pull_up_en    = GPIO_PULLUP_DISABLE;
+    in_cfg.pull_up_en    = GPIO_PULLUP_ENABLE;
     in_cfg.pull_down_en  = GPIO_PULLDOWN_DISABLE;
     in_cfg.intr_type     = GPIO_INTR_DISABLE;
 
@@ -109,7 +432,7 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
 
     /* initialize spi bus */
     bus_config.mosi_io_num     = config->mosi_gpio;
-    bus_config.miso_io_num     = GPIO_NUM_NC;
+    bus_config.miso_io_num     = config->miso_gpio;
     bus_config.sclk_io_num     = config->sclk_gpio;
     bus_config.quadwp_io_num   = GPIO_NUM_NC;
     bus_config.quadhd_io_num   = GPIO_NUM_NC;
@@ -123,10 +446,10 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
         return rc;
     }
 
-    /* initialize spi device */
+    /* initialize spi device (CS is managed manually so it stays low across cmd+data) */
     device_config.clock_speed_hz = config->clock_speed_hz;
     device_config.mode           = 0;
-    device_config.spics_io_num   = config->cs_gpio;
+    device_config.spics_io_num   = GPIO_NUM_NC;
     device_config.queue_size     = 1;
 
     rc = spi_bus_add_device(config->spi_host,
@@ -139,6 +462,9 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
     }
 
     /* set spectra device info */
+    spectra->mosi_gpio       = config->mosi_gpio;
+    spectra->sclk_gpio       = config->sclk_gpio;
+    spectra->cs_gpio         = config->cs_gpio;
     spectra->dc_gpio         = config->dc_gpio;
     spectra->rst_gpio        = config->rst_gpio;
     spectra->busy_gpio       = config->busy_gpio;
@@ -147,24 +473,240 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
     spectra->busy_timeout_ms = config->busy_timeout_ms
                                    ? config->busy_timeout_ms
                                    : SPECTRA6_DEFAULT_TIMEOUT_MS;
-    spectra->border_color    = config->border_color;
+    spectra->border_colour   = config->border_colour;
     spectra->wait_busy_cb    = config->wait_busy_cb;
     spectra->user_ctx        = config->user_ctx;
-    spectra->initialized     = true;
     spectra->deep_sleeping   = false;
 
-    ESP_LOGD(TAG, "Spectra 6 initialized (%ux%u, timeout=%lu ms)",
-             spectra->width, spectra->height,
+    /* reset and configure EL673 panel registers */
+    rc = spectra6_panel_init(spectra);
+    if (rc != ESP_OK) {
+        ESP_LOGD(TAG, "spectra6_panel_init failed: %s", esp_err_to_name(rc));
+        spi_bus_remove_device(spectra->spi);
+        spi_bus_free(config->spi_host);
+        spectra->spi = NULL;
+        return rc;
+    }
+
+    spectra->initialized = true;
+
+    ESP_LOGI(TAG, "Spectra 6 initialized (%ux%u, %d Hz, timeout=%lu ms)",
+             spectra->width, spectra->height, config->clock_speed_hz,
              (unsigned long)spectra->busy_timeout_ms);
 
     return rc;
 }
-              
 
 esp_err_t
-spectra6_set_deepsleep (void);
+spectra6_refresh (spectra6_t *spectra)
+{
+    esp_err_t rc = ESP_OK;
+    static const uint8_t btst2_refresh[] = { 0x6F, 0x1F, 0x17, 0x49 };
+    static const uint8_t psr_post[]      = { 0x4F, 0x6E };
+    uint8_t drf_mode = EL673_DRF_FULL;
+    uint8_t pof_data = 0x00;
+
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Power On, then wait up to 300 ms (Pimoroni: _busy_wait(0.3)) */
+    rc = spectra6_send_cmd(spectra, EL673_REG_PON);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    rc = spectra6_wait_busy(spectra, 300);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    ESP_LOGI(TAG, "PON done (BUSY=%d)", gpio_get_level(spectra->busy_gpio));
+
+    /* Second setting of BTST2 after PON (required by EL673 before DRF) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_BTST2,
+                                btst2_refresh, sizeof(btst2_refresh));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    /* Display Refresh, then wait out the full refresh (Pimoroni: 40 s) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_DRF,
+                                &drf_mode, sizeof(drf_mode));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    ESP_LOGI(TAG, "DRF sent (BUSY=%d), waiting up to %lu ms",
+             gpio_get_level(spectra->busy_gpio),
+             (unsigned long)spectra->busy_timeout_ms);
+    rc = spectra6_wait_busy(spectra, spectra->busy_timeout_ms);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    ESP_LOGI(TAG, "DRF done (BUSY=%d)", gpio_get_level(spectra->busy_gpio));
+
+    /* Power Off, then wait up to 300 ms (Pimoroni: _busy_wait(0.3)) */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_POF,
+                                &pof_data, sizeof(pof_data));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    rc = spectra6_wait_busy(spectra, 300);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    ESP_LOGI(TAG, "POF done (BUSY=%d)", gpio_get_level(spectra->busy_gpio));
+
+    /* Post-refresh PSR setting, then wait up to 300 ms */
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_PSR,
+                                psr_post, sizeof(psr_post));
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    rc = spectra6_wait_busy(spectra, 300);
+
+    return rc;
+}
+
+/*
+ * Row providers used by spectra6_stream_frame(). A provider fills one
+ * 400-byte scanline (2 pixels per byte) for the given row index.
+ */
+typedef void (*spectra6_row_cb_t)(uint8_t *row, uint32_t y, void *ctx);
+
+static esp_err_t
+spectra6_stream_frame (spectra6_t *spectra, spectra6_row_cb_t row_cb, void *ctx)
+{
+    esp_err_t rc = ESP_OK;
+    uint32_t y = 0;
+    int64_t start_us = 0;
+    static WORD_ALIGNED_ATTR uint8_t row[SPECTRA6_WIDTH / 2];
+
+    if (spectra == NULL || row_cb == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    ESP_LOGI(TAG, "Streaming frame (DTM1)");
+
+    /*
+     * Stream DTM1 + all rows with CS held low throughout, exactly like the
+     * Pi driver. At 10 MHz this burst is ~155 ms, so no per-row yield is
+     * needed and the task watchdog is not at risk. Yielding here would put
+     * gaps in the DTM1 stream and extend the CS-low window.
+     *
+     * Hold the bus for the whole burst: the microSD card shares it, so a card
+     * transaction must not interleave while the panel is still selected.
+     */
+    rc = spi_device_acquire_bus(spectra->spi, portMAX_DELAY);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    start_us = esp_timer_get_time();
+    gpio_set_level(spectra->cs_gpio, 0);
+    gpio_set_level(spectra->dc_gpio, 0);
+
+    rc = spectra6_spi_tx_byte(spectra, EL673_REG_DTM1);
+    if (rc == ESP_OK) {
+        gpio_set_level(spectra->dc_gpio, 1);
+
+        for (y = 0; y < spectra->height; y++) {
+            row_cb(row, y, ctx);
+
+            rc = spectra6_spi_tx_buf(spectra, row, sizeof(row));
+            if (rc != ESP_OK) {
+                break;
+            }
+        }
+    }
+
+    gpio_set_level(spectra->cs_gpio, 1);
+    gpio_set_level(spectra->dc_gpio, 0);
+
+    spi_device_release_bus(spectra->spi);
+
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    ESP_LOGI(TAG, "DTM1 burst done in %lld ms",
+             (long long)((esp_timer_get_time() - start_us) / 1000));
+
+    return spectra6_refresh(spectra);
+}
+
+static void
+spectra6_copy_row (uint8_t *row, uint32_t y, void *ctx)
+{
+    const uint8_t *src = (const uint8_t *)ctx;
+    size_t i = 0;
+
+    (void)y;
+
+    for (i = 0; i < SPECTRA6_WIDTH / 2; i++) {
+        row[i] = src[i];
+    }
+}
+
+static void
+spectra6_solid_row (uint8_t *row, uint32_t y, void *ctx)
+{
+    uint8_t byte = *(const uint8_t *)ctx;
+    size_t i = 0;
+
+    (void)y;
+
+    for (i = 0; i < SPECTRA6_WIDTH / 2; i++) {
+        row[i] = byte;
+    }
+}
 
 esp_err_t
-speectra6_wakeup_deepsleep (void);
+spectra6_callibrate (spectra6_t *spectra)
+{
+    uint32_t x = 0;
+    spectra6_colour_t c0 = SPECTRA6_BLACK;
+    spectra6_colour_t c1 = SPECTRA6_BLACK;
+    uint8_t row[SPECTRA6_WIDTH / 2] = {0};
+    spectra6_colour_t colour_array[] = {
+        SPECTRA6_BLACK,
+        SPECTRA6_WHITE,
+        SPECTRA6_YELLOW,
+        SPECTRA6_RED,
+        SPECTRA6_BLUE,
+        SPECTRA6_GREEN
+    };
+
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Build one 400-byte scanline of 6 vertical colour bands */
+    for (x = 0; x < SPECTRA6_WIDTH; x += 2) {
+        c0 = colour_array[x * SPECTRA6_MAX_COLOUR / SPECTRA6_WIDTH];
+        c1 = colour_array[(x + 1) * SPECTRA6_MAX_COLOUR / SPECTRA6_WIDTH];
+
+        /* 1 pixel is represented by a nybble, 1 byte is 2 pixels */
+        row[x / 2] = (uint8_t)((c0 << 4) | (c1 & 0x0F));
+    }
+
+    /* Expected: 00 11 22 33 55 66 (black, white, yellow, red, blue, green) */
+    ESP_LOGI(TAG, "Scanline samples: %02X %02X %02X %02X %02X %02X",
+             row[0], row[67], row[134], row[200], row[267], row[334]);
+
+    return spectra6_stream_frame(spectra, spectra6_copy_row, row);
+}
+
+esp_err_t
+spectra6_fill (spectra6_t *spectra, spectra6_colour_t colour)
+{
+    uint8_t byte = (uint8_t)((colour << 4) | (colour & 0x0F));
+
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_LOGI(TAG, "Filling frame with colour 0x%X", (unsigned)colour);
+
+    return spectra6_stream_frame(spectra, spectra6_solid_row, &byte);
+}
 
 
