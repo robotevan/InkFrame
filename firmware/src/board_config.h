@@ -65,7 +65,8 @@
 #define PIN_SD_MISO                 GPIO_NUM_3
 
 /* Runtime defaults */
-#define DEFAULT_REFRESH_INTERVAL_MIN 60
+#define DEFAULT_REFRESH_INTERVAL_MIN 3
+#define INKFRAME_RUN_CALIBRATION     0 /* Set to 1 to draw the 6-band calibration pattern */
 
 /* endif __BOARD_CONFIG_H__ */
 #endif

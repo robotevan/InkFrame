@@ -58,11 +58,11 @@ firmware/
 
 | Module | Status | Responsibility |
 | :--- | :---: | :--- |
-| **`spectra6`** ([docs.md](../firmware/components/spectra6/docs.md)) | Implemented *(except `DSLP` & early `BUSY` exit)* | Owns `SPI2_HOST` initialization (`SPI_DMA_CH_AUTO`, `max_transfer_sz = 4096`), hardware `CS` with `SPI_TRANS_CS_KEEP_ACTIVE`, 4,000-byte GDMA `DTM1` streaming (`spectra6_draw_frame`), refresh sequence (`PON` → `BTST2` → `DRF` → `POF` → `PSR`), and `DSLP` (`0x07` + `0xA5`). |
+| **`spectra6`** ([docs.md](../firmware/components/spectra6/docs.md)) | Implemented | Owns `SPI2_HOST` initialization (`SPI_DMA_CH_AUTO`, `max_transfer_sz = 4096`), hardware `CS` with `SPI_TRANS_CS_KEEP_ACTIVE`, 4,000-byte GDMA `DTM1` streaming (`spectra6_draw_frame`), refresh sequence (`PON` → `BTST2` → `DRF` → `POF` → `PSR`), early-exit `BUSY` wait, and `DSLP` (`0x07` + `0xA5`). |
 | **`sdcard`** ([docs.md](../firmware/components/sdcard/docs.md)) | Implemented | Attaches to the already-initialized `SPI2_HOST` via `esp_vfs_fat_sdspi_mount()` at `/sdcard` (read-only usage) and unmounts cleanly via `sdcard_deinit()`. |
-| **`storage`** (`firmware/src/storage.{h,c}`) | Planned | Scans the active orientation folder (`/sdcard/images/landscape/` or `/sdcard/images/portrait/`, skipping dotfiles `.*`) using `readdir()` only, selects the next image via shuffle-without-repeats, validates the chosen file's 16-byte `INK6` header (and CRC32 if non-zero), and reads its 192,000-byte payload into a `MALLOC_CAP_DMA` SRAM buffer. |
-| **`power`** (`firmware/src/power.{h,c}`) | Planned | Classifies wakeup source (`COLD_BOOT`, `TIMER`, `BTN_NEXT`, `BTN_ORIENT`), provides the `spectra6_wait_busy_cb_t` light-sleep callback on `EPD_BUSY` (`GPIO8`), configures GPIO holds (`EPD_CS`, `SD_CS`, `EPD_RST`), arms `EXT1` + timer wakeup, and enters deep sleep. |
-| **`main.c`** (`firmware/src/main.c`) | Bring-up | Coordinates a single wake cycle from boot through image display to deep sleep. |
+| **`storage`** (`firmware/src/storage.{h,c}`) | Implemented | Scans the active orientation folder (`/sdcard/images/landscape/` or `/sdcard/images/portrait/`, skipping dotfiles `.*`) using `readdir()` only, selects the next image via shuffle-without-repeats, validates the chosen file's 16-byte `INK6` header (and CRC32 if non-zero), and reads its 192,000-byte payload into a `MALLOC_CAP_DMA` SRAM buffer. |
+| **`power`** (`firmware/src/power.{h,c}`) | Implemented | Classifies wakeup source (`COLD_BOOT`, `TIMER`, `BTN_NEXT`, `BTN_ORIENT`), provides the `spectra6_wait_busy_cb_t` light-sleep callback on `EPD_BUSY` (`GPIO8`), configures GPIO holds (`EPD_CS`, `SD_CS`, `EPD_RST`), arms `EXT1` + timer wakeup, and enters deep sleep. |
+| **`main.c`** (`firmware/src/main.c`) | Implemented | Coordinates a single wake cycle from boot through image display to deep sleep. |
 
 ---
 
@@ -231,10 +231,10 @@ ESP32-S3 provides 512 KB internal SRAM (~300–350 KB available to application h
 
 ---
 
-## 10. Implementation Roadmap
+## 10. Implementation Status
 
-1. **Finish `spectra6` power features**: Fix `spectra6_wait_busy()` to return early on `BUSY` high; implement `spectra6_set_deepsleep(spectra6_t *spectra)`.
-2. **Implement `storage.{h,c}`**: `readdir()`-only folder scanner (`/sdcard/images/landscape/` and `/sdcard/images/portrait/` with fallback), cycle-walking shuffle permutation, `ink_header_t` + optional CRC32 validator, and 192 KB `MALLOC_CAP_DMA` loader.
-3. **Implement `power.{h,c}`**: Wakeup cause decoder, `power_wait_busy_light_sleep()` callback on `GPIO8`, GPIO hold + `EXT1` + timer deep sleep (`DEFAULT_REFRESH_INTERVAL_MIN = 3`).
-4. **Wire end-to-end flow in `main.c`**: Replace the calibration-only boot flow with the full wake → load → display → deep-sleep lifecycle (keeping `spectra6_callibrate()` available for colour calibration).
+1. **`spectra6` power features** *(Implemented)*: Early return in `spectra6_wait_busy()` once `BUSY` goes high; `spectra6_set_deepsleep(spectra6_t *spectra)` sends `DSLP` (`0x07` + `0xA5`).
+2. **`storage.{h,c}`** *(Implemented)*: `readdir()`-only folder scanner (`/sdcard/images/landscape/` and `/sdcard/images/portrait/` with fallback), cycle-walking shuffle permutation, `ink_header_t` + optional CRC32 validator, and 192 KB `MALLOC_CAP_DMA` loader.
+3. **`power.{h,c}`** *(Implemented)*: Wakeup cause decoder, `power_wait_busy_light_sleep()` callback on `GPIO8`, GPIO hold + `EXT1` + timer deep sleep (`DEFAULT_REFRESH_INTERVAL_MIN = 3`).
+4. **End-to-end flow in `main.c`** *(Implemented)*: Full wake → load → display → deep-sleep lifecycle (set `INKFRAME_RUN_CALIBRATION` to `1` in `board_config.h` to run `spectra6_callibrate()`).
 5. **Portrait conversion in `tools/ink_convert.py`** *(Implemented)*: Auto-detects landscape vs. portrait after EXIF transpose, rotates portrait images 90° into native `800×480` scanline order, sets `flags` bit 0, and outputs into `landscape/` and `portrait/` subfolders.

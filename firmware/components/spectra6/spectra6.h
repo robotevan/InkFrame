@@ -106,11 +106,7 @@ esp_err_t
 spectra6_fill(spectra6_t *spectra, spectra6_colour_t colour);
 
 esp_err_t
-spectra6_set_deepsleep(void);
-
-esp_err_t
-speectra6_wakeup_deepsleep(void);
-
+spectra6_set_deepsleep(spectra6_t *spectra);
 
 /* endif __SPECTRA6_H__ */
 #endif

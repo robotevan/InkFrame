@@ -156,9 +156,15 @@ Called automatically by `spectra6_fill()` and `spectra6_callibrate()`.
 
 - **Returns**: `ESP_OK`, `ESP_ERR_INVALID_STATE` if `spectra` is `NULL` or uninitialized, or the SPI / `wait_busy_cb` error.
 
-### Deep-Sleep Prototypes *(Not Yet Implemented)*
+### `spectra6_set_deepsleep`
 
-`spectra6_set_deepsleep()` and `speectra6_wakeup_deepsleep()` are declared in `spectra6.h` as placeholders and do not yet have definitions in `spectra6.c`.
+```c
+esp_err_t spectra6_set_deepsleep(spectra6_t *spectra);
+```
+
+Sends `DSLP` (`0x07`) with check code `0xA5` to place the EL673 controller into deep sleep (~1–5 µA). Calling it when already in deep sleep is a safe no-op returning `ESP_OK`. To wake the panel on the next boot, call `spectra6_init()` (its hardware reset pulse on `RST` wakes the EL673 out of `DSLP`).
+
+- **Returns**: `ESP_OK`, `ESP_ERR_INVALID_STATE` if `spectra` is `NULL` or uninitialized, or the SPI error.
 
 ---
 

@@ -24,7 +24,6 @@
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
-#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -179,8 +178,10 @@ spectra6_wait_busy (spectra6_t *spectra, uint32_t timeout_ms)
 {
     int64_t start_us = 0;
     int64_t elapsed_ms = 0;
+    int64_t grace_ms = 0;
     int prev_level = 1;
     int level = 1;
+    bool saw_busy = false;
     uint32_t next_log_ms = 5000;
 
     if (spectra == NULL) {
@@ -193,101 +194,69 @@ spectra6_wait_busy (spectra6_t *spectra, uint32_t timeout_ms)
     }
 
     /*
-     * Pimoroni's _busy_wait(): if BUSY is high, assume the panel is not
-     * driving the line and wait out the full timeout. We keep sampling while
-     * we wait, so a late assert is caught, logged, and waited out. The total
-     * timeout is unchanged.
+     * BUSY is active-low (0 = busy, 1 = ready). After issuing a command, allow
+     * a short grace window (up to 200 ms) for the panel to pull BUSY low; once
+     * BUSY is observed low, return immediately as soon as it returns high.
      */
     start_us   = esp_timer_get_time();
+    grace_ms   = (timeout_ms < 200U) ? (int64_t)timeout_ms : 200;
     prev_level = gpio_get_level(spectra->busy_gpio);
+    saw_busy   = (prev_level == 0);
 
     for (;;) {
         level = gpio_get_level(spectra->busy_gpio);
+        elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+
         if (level != prev_level) {
-            elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
             ESP_LOGI(TAG, "BUSY %d -> %d at %lld ms",
                      prev_level, level, (long long)elapsed_ms);
             prev_level = level;
+            if (level == 0) {
+                saw_busy = true;
+            }
         }
 
-        elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+        if (saw_busy && level == 1) {
+            return ESP_OK;
+        }
+
+        if (!saw_busy && elapsed_ms >= grace_ms) {
+            return ESP_OK;
+        }
+
         if (elapsed_ms >= (int64_t)timeout_ms) {
-            if (prev_level == 0) {
+            if (level == 0) {
                 ESP_LOGW(TAG, "wait_busy timed out after %lu ms (BUSY still low), continuing",
                          (unsigned long)timeout_ms);
             }
             return ESP_OK;
         }
 
-        if (timeout_ms >= 5000 && elapsed_ms >= (int64_t)next_log_ms) {
+        if (timeout_ms >= 5000U && elapsed_ms >= (int64_t)next_log_ms) {
             ESP_LOGI(TAG, "wait_busy %lld/%lu ms (BUSY=%d)",
-                     (long long)elapsed_ms, (unsigned long)timeout_ms,
-                     prev_level);
-            next_log_ms += 5000;
+                     (long long)elapsed_ms, (unsigned long)timeout_ms, level);
+            next_log_ms += 5000U;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(saw_busy ? 10 : 5));
     }
 }
 
 static esp_err_t
 spectra6_reset (spectra6_t *spectra)
 {
-    int64_t start_us = 0;
-    int64_t elapsed_ms = 0;
-    int prev_level = 1;
-    int level = 1;
-    bool saw_low = false;
-    uint32_t samples = 0;
-
     if (spectra == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    /*
-     * Match Pimoroni's InkyE673.setup(): RST low 30 ms, RST high 30 ms,
-     * then a 300 ms BUSY wait. The watch below covers both the 30 ms high
-     * time and the timeout, so a short boot pulse can't hide in the gap.
-     */
+    /* Hardware reset pulse (also wakes EL673 from DSLP): RST low 30 ms, high 30 ms */
     gpio_set_level(spectra->rst_gpio, 0);
     vTaskDelay(pdMS_TO_TICKS(30));
-    ESP_LOGI(TAG, "RST low: BUSY=%d", gpio_get_level(spectra->busy_gpio));
 
     gpio_set_level(spectra->rst_gpio, 1);
-    ESP_LOGI(TAG, "RST high: BUSY=%d", gpio_get_level(spectra->busy_gpio));
+    vTaskDelay(pdMS_TO_TICKS(30));
 
-    start_us   = esp_timer_get_time();
-    prev_level = gpio_get_level(spectra->busy_gpio);
-    saw_low    = (prev_level == 0);
-
-    while ((esp_timer_get_time() - start_us) < 330000) {
-        level = gpio_get_level(spectra->busy_gpio);
-        if (level != prev_level) {
-            elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
-            ESP_LOGI(TAG, "BUSY %d -> %d after reset at %lld ms",
-                     prev_level, level, (long long)elapsed_ms);
-            prev_level = level;
-            if (level == 0) {
-                saw_low = true;
-            }
-        }
-
-        esp_rom_delay_us(250);
-
-        /* Yield every ~100 ms so the IDLE task keeps the WDT fed */
-        if ((++samples % 400U) == 0U) {
-            vTaskDelay(1);
-        }
-    }
-
-    ESP_LOGI(TAG, "Reset BUSY watch: end=%d saw_low=%d",
-             prev_level, (int)saw_low);
-
-    if (prev_level == 0) {
-        return spectra6_wait_busy(spectra, 300);
-    }
-
-    return ESP_OK;
+    return spectra6_wait_busy(spectra, 300);
 }
 
 static esp_err_t
@@ -791,6 +760,30 @@ spectra6_fill (spectra6_t *spectra, spectra6_colour_t colour)
 
     return spectra6_stream_chunks(spectra, SPECTRA6_FRAME_BYTES,
                                   spectra6_solid_chunk, &byte);
+}
+
+esp_err_t
+spectra6_set_deepsleep (spectra6_t *spectra)
+{
+    esp_err_t rc = ESP_OK;
+    uint8_t check_code = EL673_DSLP_CHECK_CODE;
+
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (spectra->deep_sleeping) {
+        return ESP_OK;
+    }
+
+    rc = spectra6_send_cmd_data(spectra, EL673_REG_DSLP,
+                                &check_code, sizeof(check_code));
+    if (rc == ESP_OK) {
+        spectra->deep_sleeping = true;
+        ESP_LOGI(TAG, "Panel entered deep sleep (DSLP)");
+    }
+
+    return rc;
 }
 
 
