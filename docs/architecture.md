@@ -10,7 +10,7 @@ InkFrame is a battery-powered 7.3" colour e-ink picture frame built on an **ESP3
 - **No PSRAM / No Wi-Fi / No Bluetooth**: Single-core 80 MHz (`CONFIG_FREERTOS_UNICORE=y`, `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y`), keeping boot time fast and internal SRAM free for a 192 KB frame buffer.
 - **Zero SD writes / zero flash wear**: The microSD card is treated as read-only; runtime playback state lives in `RTC_DATA_ATTR` (8 KB RTC slow memory).
 - **Direct 3.3 V rail**: Display and microSD breakout run directly off the ESP32-S3 `3V3` rail (no external MOSFET load switch, no `VBAT` ADC).
-- **13-pin GPIO budget**: All display signals (`GPIO8`–`GPIO13`), shared microSD (`GPIO3`, `GPIO7`), and two wake buttons (`GPIO2`, `GPIO4`) fit within the exposed pins, leaving `GPIO1`, `GPIO5`, and `GPIO6` spare.
+- **13-pin GPIO budget**: All display signals (`GPIO8`–`GPIO13`), shared microSD (`GPIO6`, `GPIO7`), and two wake buttons (`GPIO2`, `GPIO4`) fit within the exposed pins, leaving `GPIO1`, `GPIO3` (reserved/VBUS), and `GPIO5` spare.
 
 ---
 
@@ -21,14 +21,14 @@ flowchart LR
     subgraph Host["Host Tooling (Python)"]
         Photos["Source Photos\n(JPG/PNG/HEIC)"] --> Conv["tools/ink_convert.py"]
         Pal["tools/palette.yaml\n(calibrate_palette.py)"] --> Conv
-        Conv --> Files["/images/landscape/*.ink\n/images/portrait/*.ink\n(16 B hdr + 192 KB 4bpp)"]
+        Conv --> Files["/landscape/*.ink\n/portrait/*.ink\n(16 B hdr + 192 KB 4bpp)"]
     end
 
     Files -. "microSD (FAT32, RO)" .-> SD
 
     subgraph HW["InkFrame Hardware (ESP32-S3 + 3.3 V rail)"]
         MCU["ESP32-S3\n(80 MHz, 1 core, no PSRAM)"]
-        SD["microSD Breakout\nCS=GPIO7, MISO=GPIO3"]
+        SD["microSD Breakout\nCS=GPIO7, MISO=GPIO6"]
         EPD["Inky Impression 7.3\nEL673 (800x480 Spectra 6)\nCS=11, DC=10, RST=9, BUSY=8"]
         BTN["Buttons (EXT1 Active-Low)\nNext=GPIO2, Orient=GPIO4"]
 
@@ -60,7 +60,7 @@ firmware/
 | :--- | :---: | :--- |
 | **`spectra6`** ([docs.md](../firmware/components/spectra6/docs.md)) | Implemented | Owns `SPI2_HOST` initialization (`SPI_DMA_CH_AUTO`, `max_transfer_sz = 4096`), hardware `CS` with `SPI_TRANS_CS_KEEP_ACTIVE`, 4,000-byte GDMA `DTM1` streaming (`spectra6_draw_frame`), refresh sequence (`PON` → `BTST2` → `DRF` → `POF` → `PSR`), early-exit `BUSY` wait, and `DSLP` (`0x07` + `0xA5`). |
 | **`sdcard`** ([docs.md](../firmware/components/sdcard/docs.md)) | Implemented | Attaches to the already-initialized `SPI2_HOST` via `esp_vfs_fat_sdspi_mount()` at `/sdcard` (read-only usage) and unmounts cleanly via `sdcard_deinit()`. |
-| **`storage`** (`firmware/src/storage.{h,c}`) | Implemented | Scans the active orientation folder (`/sdcard/images/landscape/` or `/sdcard/images/portrait/`, skipping dotfiles `.*`) using `readdir()` only, selects the next image via shuffle-without-repeats, validates the chosen file's 16-byte `INK6` header (and CRC32 if non-zero), and reads its 192,000-byte payload into a `MALLOC_CAP_DMA` SRAM buffer. |
+| **`storage`** (`firmware/src/storage.{h,c}`) | Implemented | Scans the active orientation folder (`/sdcard/landscape/` or `/sdcard/portrait/`, skipping dotfiles `.*`) using `readdir()` only, selects the next image via shuffle-without-repeats, validates the chosen file's 16-byte `INK6` header (and CRC32 if non-zero), and reads its 192,000-byte payload into a `MALLOC_CAP_DMA` SRAM buffer. |
 | **`power`** (`firmware/src/power.{h,c}`) | Implemented | Classifies wakeup source (`COLD_BOOT`, `TIMER`, `BTN_NEXT`, `BTN_ORIENT`), provides the `spectra6_wait_busy_cb_t` light-sleep callback on `EPD_BUSY` (`GPIO8`), configures GPIO holds (`EPD_CS`, `SD_CS`, `EPD_RST`), arms `EXT1` + timer wakeup, and enters deep sleep. |
 | **`main.c`** (`firmware/src/main.c`) | Implemented | Coordinates a single wake cycle from boot through image display to deep sleep. |
 
@@ -72,7 +72,7 @@ Because the 13-pin ESP32-S3 board shares `MOSI` (`GPIO12`) and `SCLK` (`GPIO13`)
 
 1. **Initialization order**:
    - `main.c` configures `PIN_SD_CS` (`GPIO7`) as an output driven **HIGH** before `spectra6_init()` so the microSD card stays deselected while the display initializes.
-   - `spectra6_init()` calls `spi_bus_initialize(SPI2_HOST, ...)` with `miso_io_num = PIN_SD_MISO` (`GPIO3`) so MISO is routed for the SD card even though the display does not read MISO.
+   - `spectra6_init()` calls `spi_bus_initialize(SPI2_HOST, ...)` with `miso_io_num = PIN_SD_MISO` (`GPIO6`) so MISO is routed for the SD card even though the display does not read MISO.
    - `sdcard_init()` attaches to `SPI2_HOST` using `PIN_SD_CS` (`GPIO7`).
 2. **Per-device clocks**: ESP-IDF configures SPI clock speed per device (`EPD_SPI_CLOCK_HZ` = 2 MHz during bring-up / up to 10 MHz on short wiring; `SD_SPI_CLOCK_KHZ` = 10 MHz). No second SPI bus is needed.
 3. **Load-then-burst transfer (no bus contention)**:
@@ -112,7 +112,7 @@ flowchart TD
 
 - **SD card missing, mount failure, or zero valid `.ink` files**: Log a warning, leave the current e-ink image untouched, put the EL673 into `DSLP`, and return to deep sleep for the configured interval.
 - **Corrupt `.ink` file** (bad magic/version/dimensions/size or non-zero CRC32 mismatch): Skip the chosen file and advance to the next shuffled candidate before falling back to keeping the current screen.
-- **Empty or missing orientation folder**: If the active folder (`/sdcard/images/landscape/` or `/sdcard/images/portrait/`) is missing or has zero `.ink` files, fall back to the other orientation folder (and finally `/sdcard/images/` root if neither subfolder exists).
+- **Empty or missing orientation folder**: If the active folder (`/sdcard/landscape/` or `/sdcard/portrait/`) is missing or has zero `.ink` files, fall back to the other orientation folder (and finally `/sdcard/` root if neither subfolder exists).
 
 ---
 
@@ -123,7 +123,7 @@ flowchart TD
 Orientation is indexed by directory so the ESP32 never has to open every file on the SD card just to check `ink_header_t.flags`:
 
 ```text
-/sdcard/images/
+/sdcard/
 ├── landscape/
 │   ├── 0001.ink
 │   └── ...
@@ -156,7 +156,7 @@ typedef struct {
 
 To guarantee every image in the active folder is shown once before any repeat—without storing an array of filenames or visited bitsets in RTC RAM—`storage` uses a **cycle-walking bijective permutation** `perm(pos, N, seed)` over `[0, N - 1]` (e.g., a 4-round Feistel network on the smallest even bit width `>= N`):
 
-1. Scan the active folder (`/sdcard/images/landscape/` or `/sdcard/images/portrait/`, with fallback) via `readdir()` and count `.ink` files (`N`, skipping `.*` dotfiles).
+1. Scan the active folder (`/sdcard/landscape/` or `/sdcard/portrait/`, with fallback) via `readdir()` and count `.ink` files (`N`, skipping `.*` dotfiles).
 2. If `magic != INKFRAME_RTC_MAGIC`, `N != last_count`, or `shuffle_pos >= N`:
    - Pick a fresh `shuffle_seed = esp_random()`, set `shuffle_pos = 0`, and record `last_count = N`.
 3. Compute `target_idx = perm(shuffle_pos, N, shuffle_seed)` and open only the `target_idx`-th `.ink` file, validating its 16-byte header and reading its 192,000-byte payload.
@@ -217,10 +217,10 @@ ESP32-S3 provides 512 KB internal SRAM (~300–350 KB available to application h
 | :---: | :--- | :--- | :--- |
 | `GPIO1` | *(unused)* | Spare | — |
 | `GPIO2` | `PIN_BTN_NEXT` | Next image (active-low) | `EXT1` wakeup, RTC pull-up |
-| `GPIO3` | `PIN_SD_MISO` | Shared `SPI2` MISO | Input (high-Z when `SD_CS=1`) |
+| `GPIO3` | *(unused)* | Reserved (JTAG strap / VBUS divider) | — |
 | `GPIO4` | `PIN_BTN_ORIENT` | Toggle orientation (active-low) | `EXT1` wakeup, RTC pull-up |
 | `GPIO5` | *(unused)* | Spare | — |
-| `GPIO6` | *(unused)* | Spare | — |
+| `GPIO6` | `PIN_SD_MISO` | Shared `SPI2` MISO | Input (high-Z when `SD_CS=1`) |
 | `GPIO7` | `PIN_SD_CS` | microSD chip select | Output HIGH (`gpio_hold_en`) |
 | `GPIO8` | `PIN_EPD_BUSY` | Display busy (active-low, RTC) | Input (light-sleep wakeup during `DRF`) |
 | `GPIO9` | `PIN_EPD_RST` | Display reset (active-low) | Output HIGH (`gpio_hold_en`, keeps `DSLP`) |
@@ -234,7 +234,7 @@ ESP32-S3 provides 512 KB internal SRAM (~300–350 KB available to application h
 ## 10. Implementation Status
 
 1. **`spectra6` power features** *(Implemented)*: Early return in `spectra6_wait_busy()` once `BUSY` goes high; `spectra6_set_deepsleep(spectra6_t *spectra)` sends `DSLP` (`0x07` + `0xA5`).
-2. **`storage.{h,c}`** *(Implemented)*: `readdir()`-only folder scanner (`/sdcard/images/landscape/` and `/sdcard/images/portrait/` with fallback), cycle-walking shuffle permutation, `ink_header_t` + optional CRC32 validator, and 192 KB `MALLOC_CAP_DMA` loader.
+2. **`storage.{h,c}`** *(Implemented)*: `readdir()`-only folder scanner (`/sdcard/landscape/` and `/sdcard/portrait/` with fallback), cycle-walking shuffle permutation, `ink_header_t` + optional CRC32 validator, and 192 KB `MALLOC_CAP_DMA` loader.
 3. **`power.{h,c}`** *(Implemented)*: Wakeup cause decoder, `power_wait_busy_light_sleep()` callback on `GPIO8`, GPIO hold + `EXT1` + timer deep sleep (`DEFAULT_REFRESH_INTERVAL_MIN = 3`).
 4. **End-to-end flow in `main.c`** *(Implemented)*: Full wake → load → display → deep-sleep lifecycle (set `INKFRAME_RUN_CALIBRATION` to `1` in `board_config.h` to run `spectra6_callibrate()`).
 5. **Portrait conversion in `tools/ink_convert.py`** *(Implemented)*: Auto-detects landscape vs. portrait after EXIF transpose, rotates portrait images 90° into native `800×480` scanline order, sets `flags` bit 0, and outputs into `landscape/` and `portrait/` subfolders.

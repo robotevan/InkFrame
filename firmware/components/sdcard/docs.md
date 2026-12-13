@@ -150,7 +150,7 @@ void read_sample_file(void)
                      card->cid.name, (unsigned)card->csd.sector_size);
         }
 
-        fp = fopen(SD_MOUNT_POINT "/images/0001.ink", "rb");
+        fp = fopen(SD_MOUNT_POINT "/landscape/0001.ink", "rb");
         if (fp != NULL) {
             nread = fread(header, 1, sizeof(header), fp);
             ESP_LOGI(TAG, "Read %u header bytes", (unsigned)nread);

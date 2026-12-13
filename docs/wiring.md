@@ -48,7 +48,7 @@ The 13-pin board does not have four spare GPIOs for a second SPI bus, so the car
 | ESP32-S3 Pin | Signal | microSD Breakout | Notes |
 | :---: | :--- | :--- | :--- |
 | **`GPIO7`** | `SD_CS` | `CS` | Chip select (active-low, idle high) |
-| **`GPIO3`** | `SD_MISO` | `MISO` / `DO` | Shared SPI2 MISO (input; high-Z when `SD_CS` is high) |
+| **`GPIO6`** | `SD_MISO` | `MISO` / `DO` | Shared SPI2 MISO (avoids `GPIO3` VBUS/strapping conflicts) |
 | **`GPIO12`** | `SD_MOSI` | `MOSI` / `DI` | Shared with `EPD_MOSI` |
 | **`GPIO13`** | `SD_SCLK` | `SCK` / `CLK` | Shared with `EPD_SCLK` |
 
@@ -67,7 +67,6 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 | **`GPIO2`** | **Next Image** | **Pin 29** (Button A / RPi GPIO 5) |
 | **`GPIO4`** | **Toggle Landscape / Portrait** | **Pin 31** (Button B / RPi GPIO 6) |
 | **`GPIO5`** | **Previous Image** *(optional)* | **Pin 36** (Button C / RPi GPIO 16) |
-| **`GPIO6`** | **Force Refresh / Interval** *(optional)* | **Pin 18** (Button D / RPi GPIO 24) |
 
 ---
 
@@ -84,10 +83,9 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 ## 6. Reserved Pins (Do Not Use)
 
 - **`GPIO0`**: BOOT strapping pin (must remain HIGH at boot).
+- **`GPIO3`**: JTAG-source strapping pin (and tied to an onboard VBUS-detect divider on many ESP32-S3 SuperMini boards). Left unused.
 - **`GPIO19`, `GPIO20`**: Native USB-Serial/JTAG (`USB_D-` / `USB_D+`) for flashing and serial monitor.
 - **`GPIO26`–`GPIO32`**: SPI flash (and PSRAM, if fitted). Never use these.
-
-> **`GPIO3` is used for `SD_MISO`.** It is a JTAG-source strapping pin only at reset; with `SD_CS` high, the card leaves MISO high-Z during boot, so it does not change the boot mode.
 
 ---
 
@@ -104,8 +102,7 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 /* Buttons (RTC GPIOs, active-low to GND, internal RTC pull-up) */
 #define PIN_BTN_NEXT        GPIO_NUM_2
 #define PIN_BTN_ORIENT      GPIO_NUM_4
-#define PIN_BTN_PREV        GPIO_NUM_5
-#define PIN_BTN_EXTRA       GPIO_NUM_6
+#define PIN_BTN_PREV        GPIO_NUM_5 /* optional */
 
 /* E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13) */
 #define EPD_SPI_HOST        SPI2_HOST
@@ -121,7 +118,7 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 #define PIN_SD_CS           GPIO_NUM_7
 #define PIN_SD_MOSI         PIN_EPD_MOSI
 #define PIN_SD_SCLK         PIN_EPD_SCLK
-#define PIN_SD_MISO         GPIO_NUM_3
+#define PIN_SD_MISO         GPIO_NUM_6
 ```
 
 ---
@@ -130,12 +127,12 @@ All button pins are **RTC GPIOs** wired **active-low to `GND`** (using the ESP32
 
 | GPIO | Function | Notes |
 | :---: | :--- | :--- |
-| **1** | `VBAT_ADC` | 2:1 divider (470 kΩ / 470 kΩ) |
+| **1** | `VBAT_ADC` *(optional)* | 2:1 divider (470 kΩ / 470 kΩ) |
 | **2** | `BTN_NEXT` | Active-low, internal pull-up |
-| **3** | `SD_MISO` | Shared SPI2; input |
+| **3** | *(unused)* | Reserved (JTAG strap / SuperMini VBUS divider) |
 | **4** | `BTN_ORIENT` | Active-low, internal pull-up |
-| **5** | `BTN_PREV` | Active-low, internal pull-up |
-| **6** | `BTN_EXTRA` | Active-low, internal pull-up |
+| **5** | `BTN_PREV` *(optional)* | Active-low, internal pull-up |
+| **6** | `SD_MISO` | Shared SPI2; input |
 | **7** | `SD_CS` | Active-low, idle high |
 | **8** | `EPD_BUSY` | Active-low |
 | **9** | `EPD_RST` | Active-low reset |

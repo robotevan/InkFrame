@@ -29,8 +29,7 @@
 /* Buttons (RTC GPIOs, active-low to GND, internal RTC pull-up) */
 #define PIN_BTN_NEXT                GPIO_NUM_2
 #define PIN_BTN_ORIENT              GPIO_NUM_4
-#define PIN_BTN_PREV                GPIO_NUM_5
-#define PIN_BTN_EXTRA               GPIO_NUM_6
+#define PIN_BTN_PREV                GPIO_NUM_5 /* optional, unused */
 
 /*
  * E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13)
@@ -62,11 +61,12 @@
 #define PIN_SD_CS                   GPIO_NUM_7
 #define PIN_SD_MOSI                 PIN_EPD_MOSI
 #define PIN_SD_SCLK                 PIN_EPD_SCLK
-#define PIN_SD_MISO                 GPIO_NUM_3
+#define PIN_SD_MISO                 GPIO_NUM_6
 
 /* Runtime defaults */
-#define DEFAULT_REFRESH_INTERVAL_MIN 3
+#define DEFAULT_REFRESH_INTERVAL_MIN (24 * 60) /* Once per day (1440 min) */
 #define INKFRAME_RUN_CALIBRATION     0 /* Set to 1 to draw the 6-band calibration pattern */
+#define INKFRAME_DEBUG_NO_SLEEP      1 /* Set to 1 to disable light/deep sleep (keeps USB alive) */
 
 /* endif __BOARD_CONFIG_H__ */
 #endif

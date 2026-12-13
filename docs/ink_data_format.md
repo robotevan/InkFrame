@@ -8,17 +8,16 @@ Target panel: **Pimoroni Inky Impression 7.3" (2025 Edition)** — 800×480 E In
 
 ```text
 /
-└── images/
-    ├── landscape/
-    │   ├── 0001.ink
-    │   └── ...
-    └── portrait/
-        ├── 0001.ink
-        └── ...
+├── landscape/
+│   ├── 0001.ink
+│   └── ...
+└── portrait/
+    ├── 0001.ink
+    └── ...
 ```
 
 - **Read-only mount**: The firmware never writes to the SD card, avoiding FAT32 corruption on low-battery brownouts.
-- **Directory-based orientation**: Landscape and portrait images live in `/images/landscape/` and `/images/portrait/` so the ESP32 only needs `readdir()` to count and pick a file (zero extra `fopen()` calls). If the active folder is missing or empty, the firmware falls back to the other subfolder (and then `/images/` root).
+- **Directory-based orientation**: Landscape and portrait images live in `/landscape/` and `/portrait/` so the ESP32 only needs `readdir()` to count and pick a file (zero extra `fopen()` calls). If the active folder is missing or empty, the firmware falls back to the other subfolder (and then `/` root).
 - **File filtering**: Match `*.ink` files, ignore hidden/AppleDouble dotfiles (`.*`, such as macOS `._0001.ink`), and validate the 16-byte header on the chosen file before refreshing the display.
 
 ---
@@ -70,7 +69,7 @@ typedef struct __attribute__((packed)) {
 
 No PSRAM is required. Because the microSD card and display share `SPI2_HOST`, the firmware loads the frame from SD before starting the display's `DTM1` burst:
 
-1. Open `/sdcard/images/<landscape|portrait>/<file>.ink` and read the 16-byte `ink_header_t`.
+1. Open `/sdcard/<landscape|portrait>/<file>.ink` and read the 16-byte `ink_header_t`.
 2. Verify `magic == "INK6"`, `version == 1`, `width == 800`, `height == 480`, `bpp == 4`, `compression == 0` (and CRC32 if `crc32 != 0`).
 3. Allocate a **192,000-byte** `MALLOC_CAP_DMA` buffer in internal SRAM, read the full payload from SD (`fread`), close the file, and unmount the SD card (`sdcard_deinit()`).
 4. Call `spectra6_draw_frame()` to send `DTM1` (`0x10`) followed by **48 × 4,000-byte** zero-copy GDMA chunks over `SPI2` (with hardware `CS` held low via `SPI_TRANS_CS_KEEP_ACTIVE`).

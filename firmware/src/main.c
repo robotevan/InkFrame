@@ -21,6 +21,8 @@
 
 #include "board_config.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "power.h"
 #include "sdcard.h"
 #include "spectra6.h"
@@ -39,6 +41,11 @@ void app_main(void)
     sdcard_t sd = {0};
     uint8_t *frame_buf = NULL;
     size_t frame_len = 0U;
+
+#if INKFRAME_DEBUG_NO_SLEEP
+    /* Give native USB-Serial/JTAG time to re-enumerate so early logs are visible */
+    vTaskDelay(pdMS_TO_TICKS(1500));
+#endif
 
     ESP_LOGI(TAG, "InkFrame booted on ESP32-S3");
 
@@ -82,6 +89,9 @@ void app_main(void)
         ESP_LOGE(TAG, "spectra6_init failed: %s", esp_err_to_name(rc));
         power_enter_deep_sleep(DEFAULT_REFRESH_INTERVAL_MIN);
     }
+
+    /* Enable internal pull-up on shared SD MISO (required by SPI SD cards) */
+    gpio_set_pull_mode(PIN_SD_MISO, GPIO_PULLUP_ONLY);
 
 #if INKFRAME_RUN_CALIBRATION
     /* Draw the 6-band calibration pattern (black, white, yellow, red, blue, green) */

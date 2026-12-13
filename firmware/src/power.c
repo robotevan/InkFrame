@@ -121,10 +121,19 @@ power_wait_busy_light_sleep (gpio_num_t busy_gpio,
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    /* Short waits (PON, POF, PSR): poll briefly to avoid sleep entry overhead */
+    /* Short waits (PON, POF, PSR) or debug mode: poll without light sleep */
+#if INKFRAME_DEBUG_NO_SLEEP
+    if (true) {
+#else
     if (timeout_ms <= POWER_LIGHT_SLEEP_MIN_MS) {
+#endif
         for (;;) {
             if (gpio_get_level(busy_gpio) == 1) {
+                elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+                if (timeout_ms > POWER_LIGHT_SLEEP_MIN_MS) {
+                    ESP_LOGI(TAG, "BUSY released after %lld ms (poll, no-sleep debug)",
+                             (long long)elapsed_ms);
+                }
                 return ESP_OK;
             }
 
@@ -177,6 +186,7 @@ power_wait_busy_light_sleep (gpio_num_t busy_gpio,
     return ESP_OK;
 }
 
+#if !INKFRAME_DEBUG_NO_SLEEP
 static void
 power_configure_rtc_button (gpio_num_t pin)
 {
@@ -185,10 +195,20 @@ power_configure_rtc_button (gpio_num_t pin)
     rtc_gpio_pullup_en(pin);
     rtc_gpio_pulldown_dis(pin);
 }
+#endif
 
 void
 power_enter_deep_sleep (uint32_t interval_min)
 {
+#if INKFRAME_DEBUG_NO_SLEEP
+    ESP_LOGI(TAG, "INKFRAME_DEBUG_NO_SLEEP=1: skipping deep sleep (%lu min); USB stays active",
+             (unsigned long)interval_min);
+    fflush(stdout);
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#else
     gpio_config_t hold_cfg = {0};
     uint64_t ext1_mask = 0ULL;
     int64_t wait_start_us = 0;
@@ -241,4 +261,5 @@ power_enter_deep_sleep (uint32_t interval_min)
     fflush(stdout);
 
     esp_deep_sleep_start();
+#endif
 }

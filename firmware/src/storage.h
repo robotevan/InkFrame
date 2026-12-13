@@ -59,10 +59,11 @@ storage_orientation_t
 storage_get_orientation(void);
 
 /*
- * Scan the active orientation folder under `<mount_point>/images/` using
- * readdir() only, pick the next non-repeating shuffled `.ink` image, validate
- * its 16-byte header (and CRC32 if non-zero), and load the 192,000-byte
- * payload into a newly allocated MALLOC_CAP_DMA buffer returned in `*out_buf`.
+ * Scan the active orientation folder under `<mount_point>/` (`landscape/` or
+ * `portrait/`, with fallback to `<mount_point>/`) using readdir() only, pick
+ * the next non-repeating shuffled `.ink` image, validate its 16-byte header
+ * (and CRC32 if non-zero), and load the 192,000-byte payload into a newly
+ * allocated MALLOC_CAP_DMA buffer returned in `*out_buf`.
  *
  * Caller owns `*out_buf` and must release it with free().
  */

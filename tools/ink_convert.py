@@ -186,9 +186,8 @@ def build_spectra6_palette(
         b = int(round(sat[2] * s + desat[2] * (1.0 - s)))
         flat.extend([r, g, b])
 
-    # Pillow requires a 256-entry (768-byte) palette
-    flat.extend([0, 0, 0] * (256 - FRAME_COLOURS))
-
+    # Only include the 6 real colors (padding with [0, 0, 0] would let Pillow
+    # quantize dark pixels to index 6 when calibrated black is > (0, 0, 0)).
     palette_image = Image.new("P", (1, 1))
     palette_image.putpalette(flat)
     return palette_image

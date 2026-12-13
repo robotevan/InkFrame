@@ -21,6 +21,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,6 +132,9 @@ storage_count_ink_files (const char *dir_path)
 
     dir = opendir(dir_path);
     if (dir == NULL) {
+        if (errno != ENOENT) {
+            ESP_LOGW(TAG, "opendir(%s) failed: errno=%d", dir_path, errno);
+        }
         return 0U;
     }
 
@@ -275,22 +279,26 @@ storage_select_folder (const char *mount_point,
     }
 
     if (g_rtc.orientation == (uint8_t)STORAGE_ORIENT_PORTRAIT) {
-        subpaths[0]   = "images/portrait";
+        subpaths[0]   = "portrait";
         folder_ids[0] = 2U;
-        subpaths[1]   = "images/landscape";
+        subpaths[1]   = "landscape";
         folder_ids[1] = 1U;
     } else {
-        subpaths[0]   = "images/landscape";
+        subpaths[0]   = "landscape";
         folder_ids[0] = 1U;
-        subpaths[1]   = "images/portrait";
+        subpaths[1]   = "portrait";
         folder_ids[1] = 2U;
     }
-    subpaths[2]   = "images";
+    subpaths[2]   = "";
     folder_ids[2] = 3U;
 
     for (i = 0U; i < 3U; i++) {
-        written = snprintf(out_dir, out_dir_sz, "%s/%s",
-                           mount_point, subpaths[i]);
+        if (subpaths[i][0] == '\0') {
+            written = snprintf(out_dir, out_dir_sz, "%s", mount_point);
+        } else {
+            written = snprintf(out_dir, out_dir_sz, "%s/%s",
+                               mount_point, subpaths[i]);
+        }
         if (written <= 0 || (size_t)written >= out_dir_sz) {
             continue;
         }
@@ -374,7 +382,7 @@ storage_load_next_frame (const char *mount_point,
     rc = storage_select_folder(mount_point, dir_path, sizeof(dir_path),
                                &count, &folder_id);
     if (rc != ESP_OK) {
-        ESP_LOGW(TAG, "No .ink images found under %s/images", mount_point);
+        ESP_LOGW(TAG, "No .ink images found under %s", mount_point);
         return rc;
     }
 

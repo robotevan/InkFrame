@@ -59,6 +59,23 @@ def test_convert_to_ink_format_mode_and_range() -> None:
     assert max(out.tobytes()) <= 5
 
 
+def test_convert_dark_pixels_with_calibrated_non_zero_black() -> None:
+    # Regression: measured black > (0, 0, 0) must still quantize pure black to index 0
+    calibrated = [
+        (53, 42, 50),
+        (211, 207, 191),
+        (225, 198, 27),
+        (150, 31, 11),
+        (44, 87, 187),
+        (84, 101, 83),
+    ]
+    dark = Image.new("RGB", (16, 16), (0, 0, 0))
+    dithered = ic.convert_to_ink_format(dark, desaturated_palette=calibrated)
+    assert max(dithered.tobytes()) <= 5
+    packed = ic.convert_to_bytes(dithered)
+    assert packed == bytes([0x00]) * (16 * 16 // 2)
+
+
 def test_format_header_spec() -> None:
     hdr = ic.format_header(800, 480)
     assert len(hdr) == 16
