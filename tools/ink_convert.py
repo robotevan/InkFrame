@@ -42,6 +42,9 @@ SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".h
 
 # constants for EINK (Spectra 6: 800x480, 6 colors)
 FRAME_RESOLUTION = (800, 480)
+PORTRAIT_RESOLUTION = (480, 800)
+ORIENTATION_LANDSCAPE = "landscape"
+ORIENTATION_PORTRAIT = "portrait"
 FRAME_COLOURS = 6
 PALETTE_TO_NIBBLE = (0x0, 0x1, 0x2, 0x3, 0x5, 0x6)
 
@@ -58,12 +61,35 @@ SATURATED_PALETTE = [
 DESATURATED_PALETTE = DEFAULT_DESATURATED_PALETTE
 
 
-def resize_image(image: Image.Image) -> Image.Image:
+def detect_orientation(image: Image.Image) -> str:
     """
-    Auto-orient via EXIF and center-crop/resize the image to 800x480.
+    Determine whether an EXIF-normalized image is portrait or landscape.
     """
+    transposed = ImageOps.exif_transpose(image)
+    return ORIENTATION_PORTRAIT if transposed.height > transposed.width else ORIENTATION_LANDSCAPE
+
+
+def resize_image(image: Image.Image, orientation: str = ORIENTATION_LANDSCAPE) -> Image.Image:
+    """
+    Auto-orient via EXIF and center-crop/resize to 800x480 (landscape) or 480x800 (portrait).
+    """
+    if orientation not in (ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT):
+        raise ValueError(f"Unsupported orientation: {orientation}")
+
+    target_size = PORTRAIT_RESOLUTION if orientation == ORIENTATION_PORTRAIT else FRAME_RESOLUTION
     image = ImageOps.exif_transpose(image).convert("RGB")
-    return ImageOps.fit(image, FRAME_RESOLUTION, Image.Resampling.LANCZOS)
+    return ImageOps.fit(image, target_size, Image.Resampling.LANCZOS)
+
+
+def rotate_for_panel(image: Image.Image, portrait_rotate: str = "cw") -> Image.Image:
+    """
+    Rotate a 480x800 portrait image 90 degrees into the panel's native 800x480 layout.
+    """
+    if portrait_rotate == "cw":
+        return image.transpose(Image.Transpose.ROTATE_270)
+    if portrait_rotate == "ccw":
+        return image.transpose(Image.Transpose.ROTATE_90)
+    raise ValueError(f"Unsupported portrait_rotate direction: {portrait_rotate}")
 
 
 def sharpen_image(image: Image.Image) -> Image.Image:
@@ -207,7 +233,7 @@ def convert_to_bytes(image: Image.Image) -> bytes:
 
     return bytes(packed_data)
 
-def format_header(width: int, height: int) -> bytes:
+def format_header(width: int, height: int, is_portrait: bool = False) -> bytes:
     """
         typedef struct __attribute__((packed)) {
             char     magic[4];    // "INK6"
@@ -222,7 +248,7 @@ def format_header(width: int, height: int) -> bytes:
     """
     magic = b"INK6"
     version = 1
-    flags = 0  # landscape
+    flags = 1 if is_portrait else 0
     bpp = 4
     compression = 0
     crc32 = 0
@@ -239,7 +265,7 @@ def format_header(width: int, height: int) -> bytes:
 
     return bytes(header)
 
-def save_ink_file(image: Image.Image, output_path: Path) -> None:
+def save_ink_file(image: Image.Image, output_path: Path, is_portrait: bool = False) -> None:
     """
     Save a "P" mode image to the InkFrame .ink binary format.
     """
@@ -247,7 +273,7 @@ def save_ink_file(image: Image.Image, output_path: Path) -> None:
         raise ValueError("Image must be in 'P' mode with palette indices.")
 
     width, height = image.size
-    header = format_header(width, height)
+    header = format_header(width, height, is_portrait=is_portrait)
     payload = convert_to_bytes(image)
 
     with open(output_path, "wb") as f:
@@ -317,6 +343,20 @@ def main() -> None:
         help=f"Path to palette YAML config (default: {DEFAULT_PALETTE_PATH}).",
     )
 
+    parser.add_argument(
+        "--orientation",
+        choices=("auto", ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT),
+        default="auto",
+        help="Target orientation: auto-detect from aspect ratio, or force landscape/portrait (default: auto).",
+    )
+
+    parser.add_argument(
+        "--portrait-rotate",
+        choices=("cw", "ccw"),
+        default="cw",
+        help="90-degree rotation direction when packing portrait images into 800x480 (default: cw).",
+    )
+
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     calibrated_palette = load_palette_config(args.config)
@@ -332,7 +372,12 @@ def main() -> None:
 
     for src in files:
         with Image.open(src) as img:
-            processed = resize_image(img)
+            orientation = (
+                detect_orientation(img) if args.orientation == "auto" else args.orientation
+            )
+            is_portrait = orientation == ORIENTATION_PORTRAIT
+
+            processed = resize_image(img, orientation=orientation)
             if args.painted:
                 processed = apply_painted_effect(
                     processed,
@@ -350,12 +395,21 @@ def main() -> None:
                 desaturated_palette=calibrated_palette,
             )
 
-            ink_path = args.output / f"{src.stem}{FILE_EXTENSION}"
-            save_ink_file(dithered, ink_path)
-            print(f"Saved: {ink_path} ({ink_path.stat().st_size} bytes)")
+            panel_img = (
+                rotate_for_panel(dithered, portrait_rotate=args.portrait_rotate)
+                if is_portrait
+                else dithered
+            )
+
+            out_dir = args.output / orientation
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            ink_path = out_dir / f"{src.stem}{FILE_EXTENSION}"
+            save_ink_file(panel_img, ink_path, is_portrait=is_portrait)
+            print(f"Saved [{orientation}]: {ink_path} ({ink_path.stat().st_size} bytes)")
 
             if args.preview:
-                preview_path = args.output / f"{src.stem}_preview.png"
+                preview_path = out_dir / f"{src.stem}_preview.png"
                 dithered.convert("RGB").save(preview_path)
                 print(f"Saved preview: {preview_path}")
 

@@ -117,3 +117,70 @@ def test_apply_painted_effect_preserves_shape_and_sharp_edges() -> None:
     # Pixels right on either side of the boundary remain unblurred
     assert out.getpixel((19, 10)) == (255, 0, 0)
     assert out.getpixel((20, 10)) == (0, 0, 255)
+
+
+def test_detect_orientation_and_portrait_resize() -> None:
+    portrait_src = Image.new("RGB", (600, 1200), (10, 20, 30))
+    landscape_src = Image.new("RGB", (1200, 600), (10, 20, 30))
+    square_src = Image.new("RGB", (800, 800), (10, 20, 30))
+
+    assert ic.detect_orientation(portrait_src) == ic.ORIENTATION_PORTRAIT
+    assert ic.detect_orientation(landscape_src) == ic.ORIENTATION_LANDSCAPE
+    assert ic.detect_orientation(square_src) == ic.ORIENTATION_LANDSCAPE
+
+    resized = ic.resize_image(portrait_src, orientation=ic.ORIENTATION_PORTRAIT)
+    assert resized.size == (480, 800)
+
+
+def test_rotate_for_panel_cw_and_ccw() -> None:
+    # Mark top-left corner (0, 0) red on a 480x800 portrait image
+    img = Image.new("P", (480, 800), color=1)
+    img.putpixel((0, 0), 3)
+
+    cw = ic.rotate_for_panel(img, portrait_rotate="cw")
+    assert cw.size == (800, 480)
+    assert cw.getpixel((799, 0)) == 3  # top-left rotates 90 deg CW -> top-right
+
+    ccw = ic.rotate_for_panel(img, portrait_rotate="ccw")
+    assert ccw.size == (800, 480)
+    assert ccw.getpixel((0, 479)) == 3  # top-left rotates 90 deg CCW -> bottom-left
+
+
+def test_format_header_portrait_flag() -> None:
+    hdr = ic.format_header(800, 480, is_portrait=True)
+    _, _, flags, width, height, _, _, _ = struct.unpack("<4sBBHHBBI", hdr)
+    assert flags == 1
+    assert (width, height) == (800, 480)
+
+
+def test_cli_autodetects_orientation_subfolders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+
+    Image.new("RGB", (1000, 600), (200, 50, 50)).save(in_dir / "wide.png")
+    Image.new("RGB", (600, 1000), (50, 50, 200)).save(in_dir / "tall.png")
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["ink_convert.py", "-d", str(in_dir), "-o", str(out_dir), "--preview"],
+    )
+    ic.main()
+
+    wide_ink = out_dir / "landscape" / "wide.ink"
+    tall_ink = out_dir / "portrait" / "tall.ink"
+    assert wide_ink.is_file()
+    assert tall_ink.is_file()
+
+    wide_data = wide_ink.read_bytes()
+    tall_data = tall_ink.read_bytes()
+    assert len(wide_data) == 16 + 192_000
+    assert len(tall_data) == 16 + 192_000
+    assert wide_data[5] == 0  # flags: landscape
+    assert tall_data[5] == 1  # flags: portrait
+
+    # Previews are saved upright
+    with Image.open(out_dir / "landscape" / "wide_preview.png") as p_wide:
+        assert p_wide.size == (800, 480)
+    with Image.open(out_dir / "portrait" / "tall_preview.png") as p_tall:
+        assert p_tall.size == (480, 800)

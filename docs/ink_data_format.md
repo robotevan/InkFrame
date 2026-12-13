@@ -9,13 +9,17 @@ Target panel: **Pimoroni Inky Impression 7.3" (2025 Edition)** — 800×480 E In
 ```text
 /
 └── images/
-    ├── 0001.ink
-    ├── 0002.ink
-    └── ...
+    ├── landscape/
+    │   ├── 0001.ink
+    │   └── ...
+    └── portrait/
+        ├── 0001.ink
+        └── ...
 ```
 
 - **Read-only mount**: The firmware never writes to the SD card, avoiding FAT32 corruption on low-battery brownouts.
-- **File filtering**: Only scan `/images/*.ink`. Ignore hidden/AppleDouble dotfiles (`.*`, such as macOS `._0001.ink`) and validate the 16-byte header before refreshing the display.
+- **Directory-based orientation**: Landscape and portrait images live in `/images/landscape/` and `/images/portrait/` so the ESP32 only needs `readdir()` to count and pick a file (zero extra `fopen()` calls). If the active folder is missing or empty, the firmware falls back to the other subfolder (and then `/images/` root).
+- **File filtering**: Match `*.ink` files, ignore hidden/AppleDouble dotfiles (`.*`, such as macOS `._0001.ink`), and validate the 16-byte header on the chosen file before refreshing the display.
 
 ---
 
@@ -62,17 +66,17 @@ typedef struct __attribute__((packed)) {
 
 ---
 
-## 3. ESP32-S3 Streaming Pipeline
+## 3. ESP32-S3 Shared-Bus Transfer Pipeline
 
-No PSRAM is required. A single **4,000-byte** DMA-capable buffer in internal SRAM streams 10 scanlines at a time:
+No PSRAM is required. Because the microSD card and display share `SPI2_HOST`, the firmware loads the frame from SD before starting the display's `DTM1` burst:
 
-1. Open `/images/<file>.ink` and read the 16-byte `ink_header_t`.
-2. Verify `magic == "INK6"`, `version == 1`, `width == 800`, `height == 480`, `bpp == 4`, `compression == 0`.
-3. Send Spectra 6 `DTM` (`0x10`) command over SPI2.
-4. Loop **48 times** (`48 × 4,000 = 192,000` bytes):
-   - `fread(dma_buf, 1, 4000, f)` from SD card (SPI3).
-   - `epd_write_data(dma_buf, 4000)` to display (SPI2 DMA).
-5. Close file, trigger refresh (`DRF`, `0x12`), wait on `BUSY` interrupt, send display deep sleep (`POF` + `DSLP`), and enter ESP32-S3 deep sleep.
+1. Open `/sdcard/images/<landscape|portrait>/<file>.ink` and read the 16-byte `ink_header_t`.
+2. Verify `magic == "INK6"`, `version == 1`, `width == 800`, `height == 480`, `bpp == 4`, `compression == 0` (and CRC32 if `crc32 != 0`).
+3. Allocate a **192,000-byte** `MALLOC_CAP_DMA` buffer in internal SRAM, read the full payload from SD (`fread`), close the file, and unmount the SD card (`sdcard_deinit()`).
+4. Call `spectra6_draw_frame()` to send `DTM1` (`0x10`) followed by **48 × 4,000-byte** zero-copy GDMA chunks over `SPI2` (with hardware `CS` held low via `SPI_TRANS_CS_KEEP_ACTIVE`).
+5. Trigger refresh (`PON` → `BTST2` → `DRF`), enter ESP32-S3 light sleep on `EPD_BUSY` (`GPIO8`), run `POF` + `DSLP`, free the buffer, and enter ESP32-S3 deep sleep.
+
+See [architecture.md](architecture.md) for the full wake-to-sleep lifecycle, shuffle algorithm, and power design.
 
 ---
 
@@ -81,8 +85,15 @@ No PSRAM is required. A single **4,000-byte** DMA-capable buffer in internal SRA
 All mutable runtime state lives in ESP32-S3 RTC slow memory (survives deep sleep with zero flash wear and zero SD writes):
 
 ```c
-RTC_DATA_ATTR uint32_t g_current_index;       // Current image index (resets to 0 on cold boot)
-RTC_DATA_ATTR uint32_t g_refresh_interval_min; // Initialized from board_config.h on cold boot
+#define INKFRAME_RTC_MAGIC 0x494E4B36u /* "INK6" */
+
+typedef struct {
+    uint32_t magic;        /* Re-initialized on cold boot */
+    uint32_t shuffle_seed; /* Bijective shuffle seed */
+    uint32_t shuffle_pos;  /* Position within [0, last_count - 1] */
+    uint32_t last_count;   /* Matching image count in current cycle */
+    uint8_t  orientation;  /* 0 = landscape, 1 = portrait */
+} inkframe_rtc_state_t;
 ```
 
-On a cold power-on (e.g., battery swap), these re-initialize from compile-time defaults in `board_config.h`.
+On a cold power-on (e.g., battery swap), `magic` is invalid and the struct re-initializes with a fresh hardware RNG seed (`esp_random()`).

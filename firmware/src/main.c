@@ -27,12 +27,27 @@ static const char *TAG = "inkframe";
 void app_main(void)
 {
     esp_err_t rc = ESP_OK;
+    gpio_config_t sd_cs_cfg = {0};
     spectra6_config_t epd_cfg = {0};
     spectra6_t epd = {0};
     sdcard_config_t sd_cfg = {0};
     sdcard_t sd = {0};
 
     ESP_LOGI(TAG, "InkFrame booted on ESP32-S3");
+
+    /* keep microSD deselected on the shared SPI2 bus during display init */
+    sd_cs_cfg.pin_bit_mask = (1ULL << PIN_SD_CS);
+    sd_cs_cfg.mode         = GPIO_MODE_OUTPUT;
+    sd_cs_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    sd_cs_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    sd_cs_cfg.intr_type    = GPIO_INTR_DISABLE;
+
+    rc = gpio_config(&sd_cs_cfg);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "SD CS gpio_config failed: %s", esp_err_to_name(rc));
+        return;
+    }
+    gpio_set_level(PIN_SD_CS, 1);
 
     /* initialize Spectra 6 display */
     epd_cfg.spi_host       = EPD_SPI_HOST;

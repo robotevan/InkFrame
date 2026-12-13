@@ -29,6 +29,8 @@
 
 #define SPECTRA6_WIDTH              800
 #define SPECTRA6_HEIGHT             480
+#define SPECTRA6_FRAME_BYTES        ((SPECTRA6_WIDTH / 2) * SPECTRA6_HEIGHT)
+#define SPECTRA6_DMA_CHUNK_BYTES    4000 /* 10 scanlines; <= 4092 B single GDMA desc */
 #define SPECTRA6_MAX_COLOUR         6
 #define SPECTRA6_DEFAULT_TIMEOUT_MS 40000
 
@@ -93,6 +95,9 @@ spectra6_init(spectra6_t *spectra, const spectra6_config_t *config);
 
 esp_err_t
 spectra6_refresh(spectra6_t *spectra);
+
+esp_err_t
+spectra6_draw_frame(spectra6_t *spectra, const uint8_t *buf, size_t len);
 
 esp_err_t
 spectra6_callibrate(spectra6_t *spectra);

@@ -32,6 +32,8 @@ Then include the header:
 | :--- | :---: | :--- |
 | `SPECTRA6_WIDTH` | `800` | Panel width in pixels (`400` bytes per 4-bpp scanline) |
 | `SPECTRA6_HEIGHT` | `480` | Panel height in pixels |
+| `SPECTRA6_FRAME_BYTES` | `192000` | Full 4-bpp frame payload size (`400 × 480`) |
+| `SPECTRA6_DMA_CHUNK_BYTES` | `4000` | SPI DMA transfer chunk size (10 scanlines; fits in one 4,092 B GDMA descriptor) |
 | `SPECTRA6_MAX_COLOUR` | `6` | Number of native Spectra 6 colours |
 | `SPECTRA6_DEFAULT_TIMEOUT_MS` | `40000` | Default `DRF` busy-wait timeout (40 s) when `busy_timeout_ms == 0` |
 
@@ -73,7 +75,7 @@ Configuration passed to `spectra6_init()`:
 | `mosi_gpio` | `gpio_num_t` | SPI MOSI GPIO |
 | `miso_gpio` | `gpio_num_t` | Shared-bus SPI MISO GPIO, or `GPIO_NUM_NC` if unused |
 | `sclk_gpio` | `gpio_num_t` | SPI SCLK GPIO |
-| `cs_gpio` | `gpio_num_t` | Chip-select GPIO (active-low, driven manually across command + data) |
+| `cs_gpio` | `gpio_num_t` | Hardware SPI chip-select GPIO (active-low, held across command + data via `SPI_TRANS_CS_KEEP_ACTIVE`) |
 | `dc_gpio` | `gpio_num_t` | Data (`1`) / Command (`0`) GPIO |
 | `rst_gpio` | `gpio_num_t` | Hardware reset GPIO (active-low) |
 | `busy_gpio` | `gpio_num_t` | Busy status input GPIO (active-low; configured with internal pull-up) |
@@ -98,11 +100,23 @@ esp_err_t spectra6_init(spectra6_t *spectra, const spectra6_config_t *config);
 
 Initializes the display GPIOs, SPI bus, SPI device, and EL673 controller:
 
-1. Configures `cs_gpio`, `dc_gpio`, and `rst_gpio` as outputs (`CS=1`, `DC=0`, `RST=1`) and `busy_gpio` as an input with internal pull-up.
-2. Calls `spi_bus_initialize()` on `config->spi_host` with `SPI_DMA_CH_AUTO` (`max_transfer_sz = 4096`) and attaches the panel in SPI mode 0 with software-controlled `CS`.
+1. Configures `dc_gpio` and `rst_gpio` as outputs (`DC=0`, `RST=1`) and `busy_gpio` as an input with internal pull-up.
+2. Calls `spi_bus_initialize()` on `config->spi_host` with `SPI_DMA_CH_AUTO` (`max_transfer_sz = 4096`) and attaches the panel in SPI mode 0 with hardware-managed `CS` (`spics_io_num = config->cs_gpio`).
 3. Performs a hardware reset (`RST` low 30 ms, then high) and sends the full EL673 initialization sequence (`CMDH`, `PWR`, `PSR`, `BTST1`–`3`, `POFS`, `TCON`, `PLL`, `CDI`, `TRES`, `PWS`, `VDCS`).
 
 - **Returns**: `ESP_OK` on success, `ESP_ERR_INVALID_ARG` if `spectra` or `config` is `NULL`, or the underlying ESP-IDF GPIO/SPI error code (cleans up allocated SPI resources on failure).
+
+### `spectra6_draw_frame`
+
+```c
+esp_err_t spectra6_draw_frame(spectra6_t *spectra, const uint8_t *buf, size_t len);
+```
+
+Streams a raw 4-bpp packed pixel buffer (`len` bytes, normally `SPECTRA6_FRAME_BYTES` = `192000`) over `DTM1` (`0x10`) in `SPECTRA6_DMA_CHUNK_BYTES` (`4000`-byte) hardware SPI DMA chunks, then runs `spectra6_refresh()`.
+
+If `buf` is 4-byte aligned and in DMA-capable internal SRAM (e.g. from `heap_caps_malloc(len, MALLOC_CAP_DMA)`), chunks are transmitted zero-copy; otherwise chunks are staged automatically through an internal `DMA_ATTR` buffer.
+
+- **Returns**: `ESP_OK`, `ESP_ERR_INVALID_STATE` if `spectra` is `NULL` or uninitialized, `ESP_ERR_INVALID_ARG` if `buf` is `NULL` or `len == 0`, or the SPI transfer error.
 
 ### `spectra6_fill`
 
@@ -120,7 +134,7 @@ Streams a solid 800×480 frame filled with `colour` over `DTM1` (`0x10`) and run
 esp_err_t spectra6_callibrate(spectra6_t *spectra);
 ```
 
-Streams a 6-band vertical calibration pattern (`BLACK`, `WHITE`, `YELLOW`, `RED`, `BLUE`, `GREEN`) across the 800×480 panel and runs `spectra6_refresh()`. Intended for colour calibration with `tools/calibrate_palette.py`.
+Clears the panel to solid white (`spectra6_fill(..., SPECTRA6_WHITE)`), re-initializes the panel registers, and then streams a 6-band vertical calibration pattern (`BLACK`, `WHITE`, `YELLOW`, `RED`, `BLUE`, `GREEN`) across the 800×480 panel and runs `spectra6_refresh()`. Intended for colour calibration with `tools/calibrate_palette.py`.
 
 - **Returns**: `ESP_OK`, `ESP_ERR_INVALID_STATE` if `spectra` is `NULL` or uninitialized, or the SPI transfer error.
 

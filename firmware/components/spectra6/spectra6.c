@@ -18,9 +18,12 @@
  */
 
 #include "spectra6.h"
+#include <string.h>
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -65,10 +68,11 @@ static const char *TAG = "spectra6";
 
 /* Internal helper prototypes */
 static esp_err_t
-spectra6_spi_tx_byte(spectra6_t *spectra, uint8_t byte);
+spectra6_spi_tx_byte(spectra6_t *spectra, uint8_t byte, bool keep_cs);
 
 static esp_err_t
-spectra6_spi_tx_buf(spectra6_t *spectra, const uint8_t *data, size_t len);
+spectra6_spi_tx_buf(spectra6_t *spectra, const uint8_t *data, size_t len,
+                    bool keep_cs);
 
 static esp_err_t
 spectra6_send_cmd(spectra6_t *spectra, uint8_t cmd);
@@ -87,13 +91,14 @@ static esp_err_t
 spectra6_panel_init(spectra6_t *spectra);
 
 static esp_err_t
-spectra6_spi_tx_byte (spectra6_t *spectra, uint8_t byte)
+spectra6_spi_tx_byte (spectra6_t *spectra, uint8_t byte, bool keep_cs)
 {
     esp_err_t rc = ESP_OK;
     spi_transaction_t t = {0};
 
     t.length     = 8; /* 1 byte = 8 bits */
-    t.flags      = SPI_TRANS_USE_TXDATA;
+    t.flags      = SPI_TRANS_USE_TXDATA |
+                   (keep_cs ? SPI_TRANS_CS_KEEP_ACTIVE : 0);
     t.tx_data[0] = byte;
 
     rc = spi_device_polling_transmit(spectra->spi, &t);
@@ -101,7 +106,8 @@ spectra6_spi_tx_byte (spectra6_t *spectra, uint8_t byte)
 }
 
 static esp_err_t
-spectra6_spi_tx_buf (spectra6_t *spectra, const uint8_t *data, size_t len)
+spectra6_spi_tx_buf (spectra6_t *spectra, const uint8_t *data, size_t len,
+                     bool keep_cs)
 {
     esp_err_t rc = ESP_OK;
     spi_transaction_t t = {0};
@@ -111,6 +117,7 @@ spectra6_spi_tx_buf (spectra6_t *spectra, const uint8_t *data, size_t len)
     }
 
     t.length    = len * 8; /* bits, not bytes */
+    t.flags     = keep_cs ? SPI_TRANS_CS_KEEP_ACTIVE : 0;
     t.tx_buffer = data;
 
     rc = spi_device_polling_transmit(spectra->spi, &t);
@@ -133,18 +140,31 @@ spectra6_send_cmd_data (spectra6_t *spectra, uint8_t cmd,
         return ESP_ERR_INVALID_ARG;
     }
 
-    /* Hold CS low across both command byte and its data payload */
-    gpio_set_level(spectra->cs_gpio, 0);
-    gpio_set_level(spectra->dc_gpio, 0);
-
-    rc = spectra6_spi_tx_byte(spectra, cmd);
-    if (rc == ESP_OK && len > 0) {
-        gpio_set_level(spectra->dc_gpio, 1);
-        rc = spectra6_spi_tx_buf(spectra, data, len);
+    if (len == 0) {
+        gpio_set_level(spectra->dc_gpio, 0);
+        rc = spectra6_spi_tx_byte(spectra, cmd, false);
+        if (rc != ESP_OK) {
+            ESP_LOGD(TAG, "send_cmd(0x%02X) failed: %s",
+                     cmd, esp_err_to_name(rc));
+        }
+        return rc;
     }
 
-    gpio_set_level(spectra->cs_gpio, 1);
+    /* Hold bus so hardware CS stays active across command byte + data payload */
+    rc = spi_device_acquire_bus(spectra->spi, portMAX_DELAY);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
     gpio_set_level(spectra->dc_gpio, 0);
+    rc = spectra6_spi_tx_byte(spectra, cmd, true);
+    if (rc == ESP_OK) {
+        gpio_set_level(spectra->dc_gpio, 1);
+        rc = spectra6_spi_tx_buf(spectra, data, len, false);
+    }
+
+    gpio_set_level(spectra->dc_gpio, 0);
+    spi_device_release_bus(spectra->spi);
 
     if (rc != ESP_OK) {
         ESP_LOGD(TAG, "send_cmd_data(0x%02X, %u bytes) failed: %s",
@@ -398,9 +418,8 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
              config->mosi_gpio, config->sclk_gpio, config->cs_gpio,
              config->dc_gpio, config->rst_gpio, config->busy_gpio);
 
-    /* initialize gpio output (CS, DC, RST) */
-    out_cfg.pin_bit_mask = (1ULL << config->cs_gpio) |
-                           (1ULL << config->dc_gpio) |
+    /* initialize gpio output (DC, RST; CS is managed by the SPI peripheral) */
+    out_cfg.pin_bit_mask = (1ULL << config->dc_gpio) |
                            (1ULL << config->rst_gpio);
     out_cfg.mode         = GPIO_MODE_OUTPUT;
     out_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
@@ -413,7 +432,6 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
         return rc;
     }
 
-    gpio_set_level(config->cs_gpio, 1);
     gpio_set_level(config->dc_gpio, 0);
     gpio_set_level(config->rst_gpio, 1);
 
@@ -446,10 +464,10 @@ spectra6_init (spectra6_t *spectra, const spectra6_config_t *config)
         return rc;
     }
 
-    /* initialize spi device (CS is managed manually so it stays low across cmd+data) */
+    /* initialize spi device (hardware CS held active via SPI_TRANS_CS_KEEP_ACTIVE) */
     device_config.clock_speed_hz = config->clock_speed_hz;
     device_config.mode           = 0;
-    device_config.spics_io_num   = GPIO_NUM_NC;
+    device_config.spics_io_num   = config->cs_gpio;
     device_config.queue_size     = 1;
 
     rc = spi_bus_add_device(config->spi_host,
@@ -567,33 +585,38 @@ spectra6_refresh (spectra6_t *spectra)
 }
 
 /*
- * Row providers used by spectra6_stream_frame(). A provider fills one
- * 400-byte scanline (2 pixels per byte) for the given row index.
+ * Chunk providers used by spectra6_stream_chunks(). Either fill `dma_dst`
+ * with `chunk_len` bytes and return `dma_dst`, or return a direct DMA-capable
+ * pointer for zero-copy transmit.
  */
-typedef void (*spectra6_row_cb_t)(uint8_t *row, uint32_t y, void *ctx);
+typedef const uint8_t *(*spectra6_chunk_cb_t)(uint8_t *dma_dst,
+                                              size_t offset,
+                                              size_t chunk_len,
+                                              void *ctx);
 
 static esp_err_t
-spectra6_stream_frame (spectra6_t *spectra, spectra6_row_cb_t row_cb, void *ctx)
+spectra6_stream_chunks (spectra6_t *spectra, size_t total_len,
+                        spectra6_chunk_cb_t chunk_cb, void *ctx)
 {
     esp_err_t rc = ESP_OK;
-    uint32_t y = 0;
+    size_t offset = 0;
+    size_t remaining = 0;
+    size_t chunk_len = 0;
+    bool keep_cs = false;
+    const uint8_t *tx_ptr = NULL;
     int64_t start_us = 0;
-    static WORD_ALIGNED_ATTR uint8_t row[SPECTRA6_WIDTH / 2];
+    static DMA_ATTR uint8_t dma_chunk[SPECTRA6_DMA_CHUNK_BYTES];
 
-    if (spectra == NULL || row_cb == NULL) {
+    if (spectra == NULL || chunk_cb == NULL || total_len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_LOGI(TAG, "Streaming frame (DTM1)");
+    ESP_LOGI(TAG, "Streaming frame (DTM1, %u bytes)", (unsigned)total_len);
 
     /*
-     * Stream DTM1 + all rows with CS held low throughout, exactly like the
-     * Pi driver. At 10 MHz this burst is ~155 ms, so no per-row yield is
-     * needed and the task watchdog is not at risk. Yielding here would put
-     * gaps in the DTM1 stream and extend the CS-low window.
-     *
-     * Hold the bus for the whole burst: the microSD card shares it, so a card
-     * transaction must not interleave while the panel is still selected.
+     * Hold the bus for the whole DTM1 burst so hardware CS stays continuously
+     * low (via SPI_TRANS_CS_KEEP_ACTIVE) and no shared-bus microSD transaction
+     * interleaves while the panel is selected.
      */
     rc = spi_device_acquire_bus(spectra->spi, portMAX_DELAY);
     if (rc != ESP_OK) {
@@ -601,26 +624,31 @@ spectra6_stream_frame (spectra6_t *spectra, spectra6_row_cb_t row_cb, void *ctx)
     }
 
     start_us = esp_timer_get_time();
-    gpio_set_level(spectra->cs_gpio, 0);
     gpio_set_level(spectra->dc_gpio, 0);
 
-    rc = spectra6_spi_tx_byte(spectra, EL673_REG_DTM1);
+    rc = spectra6_spi_tx_byte(spectra, EL673_REG_DTM1, true);
     if (rc == ESP_OK) {
         gpio_set_level(spectra->dc_gpio, 1);
 
-        for (y = 0; y < spectra->height; y++) {
-            row_cb(row, y, ctx);
+        while (offset < total_len) {
+            remaining = total_len - offset;
+            chunk_len = (remaining > SPECTRA6_DMA_CHUNK_BYTES)
+                        ? SPECTRA6_DMA_CHUNK_BYTES
+                        : remaining;
+            keep_cs   = (offset + chunk_len) < total_len;
 
-            rc = spectra6_spi_tx_buf(spectra, row, sizeof(row));
+            tx_ptr = chunk_cb(dma_chunk, offset, chunk_len, ctx);
+
+            rc = spectra6_spi_tx_buf(spectra, tx_ptr, chunk_len, keep_cs);
             if (rc != ESP_OK) {
                 break;
             }
+
+            offset += chunk_len;
         }
     }
 
-    gpio_set_level(spectra->cs_gpio, 1);
     gpio_set_level(spectra->dc_gpio, 0);
-
     spi_device_release_bus(spectra->spi);
 
     if (rc != ESP_OK) {
@@ -633,35 +661,78 @@ spectra6_stream_frame (spectra6_t *spectra, spectra6_row_cb_t row_cb, void *ctx)
     return spectra6_refresh(spectra);
 }
 
-static void
-spectra6_copy_row (uint8_t *row, uint32_t y, void *ctx)
+static const uint8_t *
+spectra6_buf_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
+                    void *ctx)
 {
-    const uint8_t *src = (const uint8_t *)ctx;
-    size_t i = 0;
+    const uint8_t *src = ((const uint8_t *)ctx) + offset;
 
-    (void)y;
-
-    for (i = 0; i < SPECTRA6_WIDTH / 2; i++) {
-        row[i] = src[i];
+    if (esp_ptr_dma_capable(src) && (((uintptr_t)src & 3U) == 0U)) {
+        return src;
     }
+
+    memcpy(dma_dst, src, chunk_len);
+    return dma_dst;
 }
 
-static void
-spectra6_solid_row (uint8_t *row, uint32_t y, void *ctx)
+static const uint8_t *
+spectra6_tile_row_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
+                         void *ctx)
+{
+    const uint8_t *row = (const uint8_t *)ctx;
+    size_t row_bytes = SPECTRA6_WIDTH / 2;
+    size_t pos = 0;
+    size_t copy_len = 0;
+
+    (void)offset;
+
+    while (pos < chunk_len) {
+        copy_len = ((chunk_len - pos) > row_bytes)
+                   ? row_bytes
+                   : (chunk_len - pos);
+        memcpy(dma_dst + pos, row, copy_len);
+        pos += copy_len;
+    }
+
+    return dma_dst;
+}
+
+static const uint8_t *
+spectra6_solid_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
+                      void *ctx)
 {
     uint8_t byte = *(const uint8_t *)ctx;
-    size_t i = 0;
 
-    (void)y;
+    (void)offset;
 
-    for (i = 0; i < SPECTRA6_WIDTH / 2; i++) {
-        row[i] = byte;
+    memset(dma_dst, byte, chunk_len);
+    return dma_dst;
+}
+
+esp_err_t
+spectra6_draw_frame (spectra6_t *spectra, const uint8_t *buf, size_t len)
+{
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
     }
+
+    if (buf == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (len != SPECTRA6_FRAME_BYTES) {
+        ESP_LOGW(TAG, "draw_frame length %u != %u bytes",
+                 (unsigned)len, (unsigned)SPECTRA6_FRAME_BYTES);
+    }
+
+    return spectra6_stream_chunks(spectra, len, spectra6_buf_chunk,
+                                  (void *)buf);
 }
 
 esp_err_t
 spectra6_callibrate (spectra6_t *spectra)
 {
+    esp_err_t rc = ESP_OK;
     uint32_t x = 0;
     spectra6_colour_t c0 = SPECTRA6_BLACK;
     spectra6_colour_t c1 = SPECTRA6_BLACK;
@@ -679,6 +750,17 @@ spectra6_callibrate (spectra6_t *spectra)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* Clear the panel to white first, then re-init registers after POF */
+    rc = spectra6_fill(spectra, SPECTRA6_WHITE);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    rc = spectra6_panel_init(spectra);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
     /* Build one 400-byte scanline of 6 vertical colour bands */
     for (x = 0; x < SPECTRA6_WIDTH; x += 2) {
         c0 = colour_array[x * SPECTRA6_MAX_COLOUR / SPECTRA6_WIDTH];
@@ -692,7 +774,8 @@ spectra6_callibrate (spectra6_t *spectra)
     ESP_LOGI(TAG, "Scanline samples: %02X %02X %02X %02X %02X %02X",
              row[0], row[67], row[134], row[200], row[267], row[334]);
 
-    return spectra6_stream_frame(spectra, spectra6_copy_row, row);
+    return spectra6_stream_chunks(spectra, SPECTRA6_FRAME_BYTES,
+                                  spectra6_tile_row_chunk, row);
 }
 
 esp_err_t
@@ -706,7 +789,8 @@ spectra6_fill (spectra6_t *spectra, spectra6_colour_t colour)
 
     ESP_LOGI(TAG, "Filling frame with colour 0x%X", (unsigned)colour);
 
-    return spectra6_stream_frame(spectra, spectra6_solid_row, &byte);
+    return spectra6_stream_chunks(spectra, SPECTRA6_FRAME_BYTES,
+                                  spectra6_solid_chunk, &byte);
 }
 
 

@@ -36,12 +36,12 @@
  * E-Ink Display — Spectra 6 (SPI2, all on one side: GPIO8-13)
  *
  * These are NOT the ESP32-S3 SPI2 IOMUX pins (9-14). ESP-IDF detects the
- * mismatch and routes SPI2 through the GPIO matrix, which is fine at 10 MHz
+ * mismatch and routes SPI2 through the GPIO matrix, which is fine at 2 MHz
  * and keeps all six display signals together. The manual CS/DC/RST pins are
  * plain GPIOs and do not conflict with the peripheral's default IOMUX pins.
  */
 #define EPD_SPI_HOST                SPI2_HOST
-#define EPD_SPI_CLOCK_HZ            (10 * 1000 * 1000)
+#define EPD_SPI_CLOCK_HZ            (2 * 1000 * 1000)
 #define PIN_EPD_BUSY                GPIO_NUM_8
 #define PIN_EPD_RST                 GPIO_NUM_9
 #define PIN_EPD_DC                  GPIO_NUM_10
