@@ -35,6 +35,10 @@ typedef enum {
 power_wake_reason_t
 power_init(void);
 
+/* Enable peripheral 3.3 V rail (Inky + microSD) via high-side switch and wait to settle */
+esp_err_t
+power_periph_enable(void);
+
 const char *
 power_wake_reason_str(power_wake_reason_t reason);
 

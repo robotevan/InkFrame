@@ -57,6 +57,13 @@ void app_main(void)
         storage_toggle_orientation();
     }
 
+    /* Power on switched Inky + microSD 3.3 V rail before touching SPI pins */
+    rc = power_periph_enable();
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "power_periph_enable failed: %s", esp_err_to_name(rc));
+        power_enter_deep_sleep(DEFAULT_REFRESH_INTERVAL_MIN);
+    }
+
     /* Keep microSD deselected on the shared SPI2 bus during display init */
     sd_cs_cfg.pin_bit_mask = (1ULL << PIN_SD_CS);
     sd_cs_cfg.mode         = GPIO_MODE_OUTPUT;

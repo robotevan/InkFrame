@@ -23,8 +23,14 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 
-/* Optional VBAT ADC (ADC1_CH0, via 2:1 resistor divider) */
-#define PIN_VBAT_ADC                GPIO_NUM_1
+/*
+ * High-side peripheral power switch (BC327 PNP on 3V3 -> Inky Pin 1 / SD).
+ * Active-low: drive LOW to power Inky + SD ON; isolate (external 100 kOhm
+ * base-emitter pull-up to 3V3) to cut peripheral power in deep sleep.
+ * Set INKFRAME_USE_PERIPH_PWR_SW to 0 if peripherals are wired straight to 3V3.
+ */
+#define INKFRAME_USE_PERIPH_PWR_SW  0
+#define PIN_PERIPH_PWR_EN           GPIO_NUM_1
 
 /* Buttons (RTC GPIOs, active-low to GND, internal RTC pull-up) */
 #define PIN_BTN_NEXT                GPIO_NUM_2
@@ -66,7 +72,7 @@
 /* Runtime defaults */
 #define DEFAULT_REFRESH_INTERVAL_MIN (24 * 60) /* Once per day (1440 min) */
 #define INKFRAME_RUN_CALIBRATION     0 /* Set to 1 to draw the 6-band calibration pattern */
-#define INKFRAME_DEBUG_NO_SLEEP      1 /* Set to 1 to disable light/deep sleep (keeps USB alive) */
+#define INKFRAME_DEBUG_NO_SLEEP      0 /* Set to 1 to disable light/deep sleep (keeps USB alive) */
 
 /* endif __BOARD_CONFIG_H__ */
 #endif

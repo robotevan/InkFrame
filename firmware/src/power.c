@@ -33,6 +33,8 @@
 #define POWER_BUSY_ASSERT_GRACE_MS  200U
 #define POWER_LIGHT_SLEEP_MIN_MS    500U
 #define POWER_BTN_RELEASE_WAIT_MS   2000U
+#define POWER_PERIPH_SETTLE_MS      20U
+#define POWER_PERIPH_OFF_DELAY_MS   5U
 
 static const char *TAG = "power";
 
@@ -46,6 +48,14 @@ power_wake_reason_str (power_wake_reason_t reason)
     case POWER_WAKE_BTN_ORIENT: return "button (orientation)";
     default:                    return "unknown";
     }
+}
+
+static void
+power_release_rtc_pin (gpio_num_t pin)
+{
+    rtc_gpio_hold_dis(pin);
+    gpio_hold_dis(pin);
+    rtc_gpio_deinit(pin);
 }
 
 power_wake_reason_t
@@ -69,16 +79,55 @@ power_init (void)
         reason = POWER_WAKE_COLD_BOOT;
     }
 
-    /* Release deep-sleep pad holds and RTC GPIO ownership from previous cycle */
+    /* Release deep-sleep pad holds and RTC GPIO isolation from previous cycle */
     gpio_deep_sleep_hold_dis();
+#if INKFRAME_USE_PERIPH_PWR_SW
+    power_release_rtc_pin(PIN_PERIPH_PWR_EN);
+    power_release_rtc_pin(PIN_SD_MISO);
+    power_release_rtc_pin(PIN_SD_CS);
+    power_release_rtc_pin(PIN_EPD_BUSY);
+    power_release_rtc_pin(PIN_EPD_RST);
+    power_release_rtc_pin(PIN_EPD_DC);
+    power_release_rtc_pin(PIN_EPD_CS);
+    power_release_rtc_pin(PIN_EPD_MOSI);
+    power_release_rtc_pin(PIN_EPD_SCLK);
+#else
     gpio_hold_dis(PIN_EPD_CS);
     gpio_hold_dis(PIN_SD_CS);
     gpio_hold_dis(PIN_EPD_RST);
-    rtc_gpio_deinit(PIN_BTN_NEXT);
-    rtc_gpio_deinit(PIN_BTN_ORIENT);
+#endif
+    power_release_rtc_pin(PIN_BTN_NEXT);
+    power_release_rtc_pin(PIN_BTN_ORIENT);
 
     ESP_LOGI(TAG, "Wakeup cause: %s", power_wake_reason_str(reason));
     return reason;
+}
+
+esp_err_t
+power_periph_enable (void)
+{
+#if INKFRAME_USE_PERIPH_PWR_SW
+    esp_err_t rc = ESP_OK;
+    gpio_config_t pwr_cfg = {0};
+
+    /* Drive active-low PNP base LOW to power on Inky + microSD 3.3 V rail */
+    pwr_cfg.pin_bit_mask = (1ULL << PIN_PERIPH_PWR_EN);
+    pwr_cfg.mode         = GPIO_MODE_OUTPUT;
+    pwr_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    pwr_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    pwr_cfg.intr_type    = GPIO_INTR_DISABLE;
+
+    rc = gpio_config(&pwr_cfg);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+
+    gpio_set_level(PIN_PERIPH_PWR_EN, 0);
+    vTaskDelay(pdMS_TO_TICKS(POWER_PERIPH_SETTLE_MS));
+    return ESP_OK;
+#else
+    return ESP_OK;
+#endif
 }
 
 esp_err_t
@@ -209,24 +258,73 @@ power_enter_deep_sleep (uint32_t interval_min)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 #else
-    gpio_config_t hold_cfg = {0};
+    gpio_config_t pin_cfg = {0};
+#if INKFRAME_USE_PERIPH_PWR_SW
+    gpio_config_t in_cfg = {0};
+#endif
     uint64_t ext1_mask = 0ULL;
     int64_t wait_start_us = 0;
 
+#if INKFRAME_USE_PERIPH_PWR_SW
+    /*
+     * Shut down all peripheral signals BEFORE cutting 3.3 V so nothing
+     * back-feeds through the Inky or microSD ESD protection diodes.
+     */
+    pin_cfg.pin_bit_mask = (1ULL << PIN_EPD_CS) |
+                           (1ULL << PIN_SD_CS) |
+                           (1ULL << PIN_EPD_RST) |
+                           (1ULL << PIN_EPD_DC) |
+                           (1ULL << PIN_EPD_MOSI) |
+                           (1ULL << PIN_EPD_SCLK);
+    pin_cfg.mode         = GPIO_MODE_OUTPUT;
+    pin_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    pin_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    pin_cfg.intr_type    = GPIO_INTR_DISABLE;
+
+    gpio_config(&pin_cfg);
+    gpio_set_level(PIN_EPD_CS, 0);
+    gpio_set_level(PIN_SD_CS, 0);
+    gpio_set_level(PIN_EPD_RST, 0);
+    gpio_set_level(PIN_EPD_DC, 0);
+    gpio_set_level(PIN_EPD_MOSI, 0);
+    gpio_set_level(PIN_EPD_SCLK, 0);
+
+    in_cfg.pin_bit_mask = (1ULL << PIN_SD_MISO) |
+                          (1ULL << PIN_EPD_BUSY);
+    in_cfg.mode         = GPIO_MODE_INPUT;
+    in_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    in_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    in_cfg.intr_type    = GPIO_INTR_DISABLE;
+    gpio_config(&in_cfg);
+
+    /* Turn off active-low PNP high-side switch, let rail discharge, then isolate */
+    gpio_set_level(PIN_PERIPH_PWR_EN, 1);
+    vTaskDelay(pdMS_TO_TICKS(POWER_PERIPH_OFF_DELAY_MS));
+
+    rtc_gpio_isolate(PIN_PERIPH_PWR_EN);
+    rtc_gpio_isolate(PIN_SD_MISO);
+    rtc_gpio_isolate(PIN_SD_CS);
+    rtc_gpio_isolate(PIN_EPD_BUSY);
+    rtc_gpio_isolate(PIN_EPD_RST);
+    rtc_gpio_isolate(PIN_EPD_DC);
+    rtc_gpio_isolate(PIN_EPD_CS);
+    rtc_gpio_isolate(PIN_EPD_MOSI);
+    rtc_gpio_isolate(PIN_EPD_SCLK);
+#else
     /*
      * Drive EPD_CS, SD_CS, and EPD_RST HIGH as plain GPIOs and hold them
      * across deep sleep: keeps both SPI devices deselected and keeps EL673
      * in DSLP (pulling RST low would wake the display).
      */
-    hold_cfg.pin_bit_mask = (1ULL << PIN_EPD_CS) |
-                            (1ULL << PIN_SD_CS) |
-                            (1ULL << PIN_EPD_RST);
-    hold_cfg.mode         = GPIO_MODE_OUTPUT;
-    hold_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
-    hold_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    hold_cfg.intr_type    = GPIO_INTR_DISABLE;
+    pin_cfg.pin_bit_mask = (1ULL << PIN_EPD_CS) |
+                           (1ULL << PIN_SD_CS) |
+                           (1ULL << PIN_EPD_RST);
+    pin_cfg.mode         = GPIO_MODE_OUTPUT;
+    pin_cfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    pin_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    pin_cfg.intr_type    = GPIO_INTR_DISABLE;
 
-    gpio_config(&hold_cfg);
+    gpio_config(&pin_cfg);
     gpio_set_level(PIN_EPD_CS, 1);
     gpio_set_level(PIN_SD_CS, 1);
     gpio_set_level(PIN_EPD_RST, 1);
@@ -235,6 +333,7 @@ power_enter_deep_sleep (uint32_t interval_min)
     gpio_hold_en(PIN_SD_CS);
     gpio_hold_en(PIN_EPD_RST);
     gpio_deep_sleep_hold_en();
+#endif
 
     /* Configure EXT1 active-low wake buttons with internal RTC pull-ups */
     power_configure_rtc_button(PIN_BTN_NEXT);
