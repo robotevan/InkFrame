@@ -666,6 +666,51 @@ spectra6_tile_row_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
     return dma_dst;
 }
 
+typedef struct {
+    int32_t left;
+    int32_t right;
+    int32_t top;
+    int32_t bottom;
+} spectra6_rect_cal_ctx_t;
+
+static spectra6_colour_t
+spectra6_rect_cal_pixel (int32_t x, int32_t y,
+                         const spectra6_rect_cal_ctx_t *cal)
+{
+    bool in_box = false;
+
+    in_box = (x >= cal->left && x <= cal->right &&
+              y >= cal->top  && y <= cal->bottom);
+
+    return in_box ? SPECTRA6_BLACK : SPECTRA6_WHITE;
+}
+
+static const uint8_t *
+spectra6_rect_cal_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
+                         void *ctx)
+{
+    const spectra6_rect_cal_ctx_t *cal = (const spectra6_rect_cal_ctx_t *)ctx;
+    const size_t row_bytes = SPECTRA6_WIDTH / 2;
+    size_t i = 0;
+    size_t byte_idx = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    spectra6_colour_t c0 = SPECTRA6_WHITE;
+    spectra6_colour_t c1 = SPECTRA6_WHITE;
+
+    for (i = 0; i < chunk_len; i++) {
+        byte_idx = offset + i;
+        y = (int32_t)(byte_idx / row_bytes);
+        x = (int32_t)((byte_idx % row_bytes) * 2U);
+
+        c0 = spectra6_rect_cal_pixel(x, y, cal);
+        c1 = spectra6_rect_cal_pixel(x + 1, y, cal);
+        dma_dst[i] = (uint8_t)((c0 << 4) | (c1 & 0x0F));
+    }
+
+    return dma_dst;
+}
+
 static const uint8_t *
 spectra6_solid_chunk (uint8_t *dma_dst, size_t offset, size_t chunk_len,
                       void *ctx)
@@ -745,6 +790,39 @@ spectra6_callibrate (spectra6_t *spectra)
 
     return spectra6_stream_chunks(spectra, SPECTRA6_FRAME_BYTES,
                                   spectra6_tile_row_chunk, row);
+}
+
+esp_err_t
+spectra6_draw_rect_calibrate (spectra6_t *spectra,
+                              uint16_t rect_w,
+                              uint16_t rect_h,
+                              int16_t offset_x,
+                              int16_t offset_y)
+{
+    spectra6_rect_cal_ctx_t cal = {0};
+    int32_t clamped_w = 0;
+    int32_t clamped_h = 0;
+
+    if (spectra == NULL || !spectra->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    clamped_w = (rect_w == 0U) ? 1 : ((rect_w > SPECTRA6_WIDTH) ? SPECTRA6_WIDTH : (int32_t)rect_w);
+    clamped_h = (rect_h == 0U) ? 1 : ((rect_h > SPECTRA6_HEIGHT) ? SPECTRA6_HEIGHT : (int32_t)rect_h);
+
+    cal.left   = ((SPECTRA6_WIDTH - clamped_w) / 2) + (int32_t)offset_x;
+    cal.top    = ((SPECTRA6_HEIGHT - clamped_h) / 2) + (int32_t)offset_y;
+    cal.right  = cal.left + clamped_w - 1;
+    cal.bottom = cal.top + clamped_h - 1;
+
+    ESP_LOGI(TAG, "Drawing frame alignment rect %ldx%ld (L=%ld R=%ld T=%ld B=%ld, dx=%d dy=%d)",
+             (long)clamped_w, (long)clamped_h,
+             (long)cal.left, (long)cal.right,
+             (long)cal.top, (long)cal.bottom,
+             (int)offset_x, (int)offset_y);
+
+    return spectra6_stream_chunks(spectra, SPECTRA6_FRAME_BYTES,
+                                  spectra6_rect_cal_chunk, &cal);
 }
 
 esp_err_t

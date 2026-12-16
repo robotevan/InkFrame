@@ -71,7 +71,12 @@
 
 /* Runtime defaults */
 #define DEFAULT_REFRESH_INTERVAL_MIN (24 * 60) /* Once per day (1440 min) */
-#define INKFRAME_RUN_CALIBRATION     0 /* Set to 1 to draw the 6-band calibration pattern */
+#define INKFRAME_RUN_CALIBRATION     0 /* Set to 1 to draw the 6-band colour calibration pattern */
+#define INKFRAME_RUN_FRAME_CALIB     0 /* Set to 1 to draw the frame-offset alignment rectangle */
+#define INKFRAME_FRAME_RECT_W        699 /* 5 3/8" (683 px) + 1/8" (16 px) bleed @ 127 PPI */
+#define INKFRAME_FRAME_RECT_H        445 /* 3 3/8" (429 px) + 1/8" (16 px) bleed @ 127 PPI */
+#define INKFRAME_FRAME_OFFSET_X      0   /* Horizontal shift in px (+ right, - left) */
+#define INKFRAME_FRAME_OFFSET_Y      16  /* Shifted down 1/8" (+16 px); bottom lands at y=477/479 */
 #define INKFRAME_DEBUG_NO_SLEEP      0 /* Set to 1 to disable light/deep sleep (keeps USB alive) */
 
 /* endif __BOARD_CONFIG_H__ */

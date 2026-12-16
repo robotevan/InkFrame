@@ -102,6 +102,17 @@ spectra6_draw_frame(spectra6_t *spectra, const uint8_t *buf, size_t len);
 esp_err_t
 spectra6_callibrate(spectra6_t *spectra);
 
+/*
+ * Draw a solid black calibration rectangle (`rect_w` x `rect_h` pixels,
+ * centered and shifted by `offset_x` / `offset_y`) on a white screen.
+ */
+esp_err_t
+spectra6_draw_rect_calibrate(spectra6_t *spectra,
+                             uint16_t rect_w,
+                             uint16_t rect_h,
+                             int16_t offset_x,
+                             int16_t offset_y);
+
 esp_err_t
 spectra6_fill(spectra6_t *spectra, spectra6_colour_t colour);
 

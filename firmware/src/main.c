@@ -108,6 +108,22 @@ void app_main(void)
     } else {
         ESP_LOGI(TAG, "Calibration pattern drawn");
     }
+#elif INKFRAME_RUN_FRAME_CALIB
+    /* Draw the physical frame-offset calibration rectangle + 10/50 px rulers */
+    rc = spectra6_draw_rect_calibrate(&epd,
+                                      INKFRAME_FRAME_RECT_W,
+                                      INKFRAME_FRAME_RECT_H,
+                                      INKFRAME_FRAME_OFFSET_X,
+                                      INKFRAME_FRAME_OFFSET_Y);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "spectra6_draw_rect_calibrate failed: %s", esp_err_to_name(rc));
+    } else {
+        ESP_LOGI(TAG, "Frame alignment rectangle drawn (%ux%u, dx=%d, dy=%d)",
+                 (unsigned)INKFRAME_FRAME_RECT_W,
+                 (unsigned)INKFRAME_FRAME_RECT_H,
+                 (int)INKFRAME_FRAME_OFFSET_X,
+                 (int)INKFRAME_FRAME_OFFSET_Y);
+    }
 #else
     /* Mount microSD on shared SPI2, load 192 KB frame, and immediately unmount */
     sd_cfg.spi_host     = SD_SPI_HOST;
