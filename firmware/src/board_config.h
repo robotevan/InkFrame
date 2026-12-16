@@ -29,7 +29,7 @@
  * base-emitter pull-up to 3V3) to cut peripheral power in deep sleep.
  * Set INKFRAME_USE_PERIPH_PWR_SW to 0 if peripherals are wired straight to 3V3.
  */
-#define INKFRAME_USE_PERIPH_PWR_SW  0
+#define INKFRAME_USE_PERIPH_PWR_SW  1
 #define PIN_PERIPH_PWR_EN           GPIO_NUM_1
 
 /* Buttons (RTC GPIOs, active-low to GND, internal RTC pull-up) */

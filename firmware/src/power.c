@@ -33,7 +33,7 @@
 #define POWER_BUSY_ASSERT_GRACE_MS  200U
 #define POWER_LIGHT_SLEEP_MIN_MS    500U
 #define POWER_BTN_RELEASE_WAIT_MS   2000U
-#define POWER_PERIPH_SETTLE_MS      20U
+#define POWER_PERIPH_SETTLE_MS      100U
 #define POWER_PERIPH_OFF_DELAY_MS   5U
 
 static const char *TAG = "power";
@@ -49,6 +49,15 @@ power_wake_reason_str (power_wake_reason_t reason)
     default:                    return "unknown";
     }
 }
+
+#if !INKFRAME_DEBUG_NO_SLEEP && INKFRAME_USE_PERIPH_PWR_SW
+static void
+power_isolate_rtc_pin (gpio_num_t pin)
+{
+    rtc_gpio_init(pin);
+    rtc_gpio_isolate(pin);
+}
+#endif
 
 static void
 power_release_rtc_pin (gpio_num_t pin)
@@ -123,7 +132,10 @@ power_periph_enable (void)
     }
 
     gpio_set_level(PIN_PERIPH_PWR_EN, 0);
+    /* Hold GPIO1 LOW across light sleep (DRF) so the BC327 stays saturated */
+    gpio_hold_en(PIN_PERIPH_PWR_EN);
     vTaskDelay(pdMS_TO_TICKS(POWER_PERIPH_SETTLE_MS));
+    ESP_LOGI(TAG, "Peripheral 3.3 V rail enabled (GPIO%d=0)", (int)PIN_PERIPH_PWR_EN);
     return ESP_OK;
 #else
     return ESP_OK;
@@ -298,18 +310,19 @@ power_enter_deep_sleep (uint32_t interval_min)
     gpio_config(&in_cfg);
 
     /* Turn off active-low PNP high-side switch, let rail discharge, then isolate */
+    gpio_hold_dis(PIN_PERIPH_PWR_EN);
     gpio_set_level(PIN_PERIPH_PWR_EN, 1);
     vTaskDelay(pdMS_TO_TICKS(POWER_PERIPH_OFF_DELAY_MS));
 
-    rtc_gpio_isolate(PIN_PERIPH_PWR_EN);
-    rtc_gpio_isolate(PIN_SD_MISO);
-    rtc_gpio_isolate(PIN_SD_CS);
-    rtc_gpio_isolate(PIN_EPD_BUSY);
-    rtc_gpio_isolate(PIN_EPD_RST);
-    rtc_gpio_isolate(PIN_EPD_DC);
-    rtc_gpio_isolate(PIN_EPD_CS);
-    rtc_gpio_isolate(PIN_EPD_MOSI);
-    rtc_gpio_isolate(PIN_EPD_SCLK);
+    power_isolate_rtc_pin(PIN_PERIPH_PWR_EN);
+    power_isolate_rtc_pin(PIN_SD_MISO);
+    power_isolate_rtc_pin(PIN_SD_CS);
+    power_isolate_rtc_pin(PIN_EPD_BUSY);
+    power_isolate_rtc_pin(PIN_EPD_RST);
+    power_isolate_rtc_pin(PIN_EPD_DC);
+    power_isolate_rtc_pin(PIN_EPD_CS);
+    power_isolate_rtc_pin(PIN_EPD_MOSI);
+    power_isolate_rtc_pin(PIN_EPD_SCLK);
 #else
     /*
      * Drive EPD_CS, SD_CS, and EPD_RST HIGH as plain GPIOs and hold them
