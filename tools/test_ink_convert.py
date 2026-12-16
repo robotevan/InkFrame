@@ -201,3 +201,52 @@ def test_cli_autodetects_orientation_subfolders(tmp_path: Path, monkeypatch: pyt
         assert p_wide.size == (800, 480)
     with Image.open(out_dir / "portrait" / "tall_preview.png") as p_tall:
         assert p_tall.size == (480, 800)
+
+
+def test_place_in_frame_window_alignment_and_border() -> None:
+    inner = Image.new("P", ic.FRAMED_WINDOW_SIZE, color=0)  # solid black
+    inner.putpalette([c for rgb in ic.SATURATED_PALETTE for c in rgb])
+
+    framed = ic.place_in_frame_window(inner)
+    assert framed.size == (800, 480)
+    # Left=50, Right=748, Top=33, Bottom=477
+    assert framed.getpixel((49, 240)) == 1   # white border outside left
+    assert framed.getpixel((50, 240)) == 0   # black inside left
+    assert framed.getpixel((748, 240)) == 0  # black inside right
+    assert framed.getpixel((749, 240)) == 1  # white border outside right
+    assert framed.getpixel((400, 32)) == 1   # white border above top
+    assert framed.getpixel((400, 33)) == 0   # black inside top
+    assert framed.getpixel((400, 477)) == 0  # black inside bottom
+    assert framed.getpixel((400, 478)) == 1  # white border below bottom
+
+
+def test_cli_framed_outputs_padded_landscape_and_portrait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+
+    Image.new("RGB", (1000, 600), (0, 0, 0)).save(in_dir / "wide.png")
+    Image.new("RGB", (600, 1000), (0, 0, 0)).save(in_dir / "tall.png")
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["ink_convert.py", "-d", str(in_dir), "-o", str(out_dir), "--framed", "--preview"],
+    )
+    ic.main()
+
+    for sub, name in (("landscape", "wide"), ("portrait", "tall")):
+        data = (out_dir / sub / f"{name}.ink").read_bytes()
+        assert len(data) == 16 + 192_000
+        # Top-left corner (0, 0) in payload should be white border (nibble 0x1 -> byte 0x11)
+        assert data[16] == 0x11
+        # Center pixel (400, 240) should be black (nibble 0x0 -> byte 0x00)
+        center_off = 16 + (240 * 400) + (400 // 2)
+        assert data[center_off] == 0x00
+
+    with Image.open(out_dir / "landscape" / "wide_preview.png") as p_wide:
+        assert p_wide.size == (800, 480)
+    with Image.open(out_dir / "portrait" / "tall_preview.png") as p_tall:
+        assert p_tall.size == (480, 800)

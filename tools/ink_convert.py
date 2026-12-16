@@ -43,6 +43,10 @@ SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".h
 # constants for EINK (Spectra 6: 800x480, 6 colors)
 FRAME_RESOLUTION = (800, 480)
 PORTRAIT_RESOLUTION = (480, 800)
+# Calibrated physical frame cutout window (5 3/8" x 3 3/8" + 1/8" bleed @ 127 PPI, shifted down 1/8")
+FRAMED_WINDOW_SIZE = (699, 445)
+FRAMED_OFFSET_X = 0
+FRAMED_OFFSET_Y = 16
 ORIENTATION_LANDSCAPE = "landscape"
 ORIENTATION_PORTRAIT = "portrait"
 FRAME_COLOURS = 6
@@ -69,16 +73,54 @@ def detect_orientation(image: Image.Image) -> str:
     return ORIENTATION_PORTRAIT if transposed.height > transposed.width else ORIENTATION_LANDSCAPE
 
 
-def resize_image(image: Image.Image, orientation: str = ORIENTATION_LANDSCAPE) -> Image.Image:
+def resize_image(
+    image: Image.Image,
+    orientation: str = ORIENTATION_LANDSCAPE,
+    target_size: Optional[tuple[int, int]] = None,
+) -> Image.Image:
     """
-    Auto-orient via EXIF and center-crop/resize to 800x480 (landscape) or 480x800 (portrait).
+    Auto-orient via EXIF and center-crop/resize to 800x480 (landscape), 480x800 (portrait),
+    or a custom `(width, height)` window size.
     """
     if orientation not in (ORIENTATION_LANDSCAPE, ORIENTATION_PORTRAIT):
         raise ValueError(f"Unsupported orientation: {orientation}")
 
-    target_size = PORTRAIT_RESOLUTION if orientation == ORIENTATION_PORTRAIT else FRAME_RESOLUTION
+    if target_size is None:
+        target_size = PORTRAIT_RESOLUTION if orientation == ORIENTATION_PORTRAIT else FRAME_RESOLUTION
     image = ImageOps.exif_transpose(image).convert("RGB")
     return ImageOps.fit(image, target_size, Image.Resampling.LANCZOS)
+
+
+def place_in_frame_window(
+    panel_image: Image.Image,
+    offset_x: int = FRAMED_OFFSET_X,
+    offset_y: int = FRAMED_OFFSET_Y,
+    border: str = "white",
+) -> Image.Image:
+    """
+    Place a dithered ("P" mode) panel-oriented image onto a full 800x480 canvas
+    centered and shifted by `(offset_x, offset_y)`, padded with white or black.
+    """
+    if panel_image.mode != "P":
+        raise ValueError("Image must be in 'P' mode with palette indices.")
+    if border == "white":
+        bg_idx = 1
+    elif border == "black":
+        bg_idx = 0
+    else:
+        raise ValueError(f"Unsupported border color: {border}")
+
+    canvas_w, canvas_h = FRAME_RESOLUTION
+    img_w, img_h = panel_image.size
+    left = (canvas_w - img_w) // 2 + offset_x
+    top = (canvas_h - img_h) // 2 + offset_y
+
+    canvas = Image.new("P", (canvas_w, canvas_h), color=bg_idx)
+    palette = panel_image.getpalette()
+    if palette:
+        canvas.putpalette(palette)
+    canvas.paste(panel_image, (left, top))
+    return canvas
 
 
 def rotate_for_panel(image: Image.Image, portrait_rotate: str = "cw") -> Image.Image:
@@ -356,6 +398,23 @@ def main() -> None:
         help="90-degree rotation direction when packing portrait images into 800x480 (default: cw).",
     )
 
+    parser.add_argument(
+        "--framed",
+        action="store_true",
+        help=(
+            f"Fit images into the calibrated {FRAMED_WINDOW_SIZE[0]}x{FRAMED_WINDOW_SIZE[1]} "
+            f"frame cutout (5 3/8\" x 3 3/8\" + 1/8\" bleed, offset dy={FRAMED_OFFSET_Y:+d} px) "
+            "padded to 800x480."
+        ),
+    )
+
+    parser.add_argument(
+        "--frame-border",
+        choices=("white", "black"),
+        default="white",
+        help="Padding color outside the --framed cutout area (default: white).",
+    )
+
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     calibrated_palette = load_palette_config(args.config)
@@ -376,7 +435,12 @@ def main() -> None:
             )
             is_portrait = orientation == ORIENTATION_PORTRAIT
 
-            processed = resize_image(img, orientation=orientation)
+            target_size = None
+            if args.framed:
+                fw, fh = FRAMED_WINDOW_SIZE
+                target_size = (fh, fw) if is_portrait else (fw, fh)
+
+            processed = resize_image(img, orientation=orientation, target_size=target_size)
             if args.painted:
                 processed = apply_painted_effect(
                     processed,
@@ -400,6 +464,14 @@ def main() -> None:
                 else dithered
             )
 
+            if args.framed:
+                panel_img = place_in_frame_window(
+                    panel_img,
+                    offset_x=FRAMED_OFFSET_X,
+                    offset_y=FRAMED_OFFSET_Y,
+                    border=args.frame_border,
+                )
+
             out_dir = args.output / orientation
             out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -409,7 +481,19 @@ def main() -> None:
 
             if args.preview:
                 preview_path = out_dir / f"{src.stem}_preview.png"
-                dithered.convert("RGB").save(preview_path)
+                if args.framed:
+                    preview_img = (
+                        panel_img.transpose(
+                            Image.Transpose.ROTATE_90
+                            if args.portrait_rotate == "cw"
+                            else Image.Transpose.ROTATE_270
+                        )
+                        if is_portrait
+                        else panel_img
+                    )
+                    preview_img.convert("RGB").save(preview_path)
+                else:
+                    dithered.convert("RGB").save(preview_path)
                 print(f"Saved preview: {preview_path}")
 
 
